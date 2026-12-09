@@ -21,7 +21,9 @@ concurrency:
 jobs:
   model-tests:
     name: Randomized model tests
-    runs-on: ubuntu-latest
+    # glommio 0.9.0's bundled liburing fails to compile against Ubuntu 26.04's glibc
+    # (struct open_how), so jobs that build lark-server stay on 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +57,9 @@ jobs:
 
   rest-conformance:
     name: REST conformance, high case counts
-    runs-on: ubuntu-latest
+    # glommio 0.9.0's bundled liburing fails to compile against Ubuntu 26.04's glibc
+    # (struct open_how), so jobs that build lark-server stay on 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
