@@ -12,6 +12,11 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 `lark-blob` callers pass the WAL sequence to `open_with_sidecar` and `apply_updates_with_sidecar`, and should call `finish_interrupted_flush` before reading a blob that may have crashed.
 
+### Security
+
+- lark-edge now builds with Go 1.27.4, which fixes an HTTP/1 server crash in `http.MaxBytesReader` (GO-2026-6859). The edge wraps request bodies in it on its public HTTP endpoints, so the crash was reachable.
+- Updated serde_json to 1.0.157 (RUSTSEC-2026-0650, RUSTSEC-2026-0649, RUSTSEC-2026-0659) and url to 2.5.9 (RUSTSEC-2026-0592). lark-server doesn't enable serde_json's `raw_value` feature or deserialize maps with `bool` keys, and it uses `url` only through `ureq`, for the coordinator URL the operator sets, so none of these were reachable; the update clears the advisories.
+- Refreshed the dashboard's and the sticky-notes example's npm lockfiles to pick up fixed versions of ws, cross-spawn, minimatch and typescript-eslint. The dashboard bundle includes only ws's browser stub, and the rest are build tools, so none of them ships in the edge image.
 ### Changed
 
 - `lark-server` deregisters from the coordinator on a graceful shutdown, so clients are routed away from it right away instead of until its heartbeat times out, which took about a minute. Proxies no longer write a heartbeat for a server they have no open connection to, so a server that stops without deregistering drops out of routing once `HEARTBEAT_TIMEOUT` passes, not after up to twice that.
