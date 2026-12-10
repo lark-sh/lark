@@ -6,6 +6,10 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- `make up-release` pulls the published images before starting them, so a `latest` image cached from an earlier release no longer keeps running after a new one is published. If the pull fails, as when offline, it starts the images already on the machine.
+
 ## [0.5.0] — 2026-12-10
 
 ### Upgrading
