@@ -68,7 +68,7 @@ help:
 	@echo "  make build-spa     Just the dashboard SPA (Vite, into edge/dashboard/dist)."
 	@echo ""
 	@echo "  make up          docker compose up --build (compiles from source)."
-	@echo "  make up-release  docker compose up using prebuilt GHCR images (fast; no toolchain)."
+	@echo "  make up-release  Pull the published GHCR images and start them (fast; no toolchain)."
 	@echo "  make pull-release  Pull the latest published images without starting them."
 	@echo "  make down        docker compose down."
 	@echo "  make reset       docker compose down -v (also drops data volumes — wipes SQLite + per-DB blobs)."
@@ -162,8 +162,12 @@ up: .env
 
 # Run the stack from prebuilt GHCR images (docker-compose.prod.yml) instead of
 # compiling. Reuses the same .env / SERVER_SECRET generation as `make up`.
+# Pulls first, so a `latest` image cached from an earlier release is replaced by
+# the current one. If the pull fails, as when offline, it starts the images
+# already on the machine.
 .PHONY: up-release
 up-release: .env
+	docker compose -f docker-compose.prod.yml pull --ignore-pull-failures
 	docker compose -f docker-compose.prod.yml up
 
 .PHONY: pull-release
