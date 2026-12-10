@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/lark-sh/lark/edge/auth"
 	"github.com/lark-sh/lark/edge/backend"
@@ -596,6 +597,11 @@ func TestClientIsAuthMessageLark(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "unauth message",
+			data:     testutil.MustMarshalJSON(map[string]interface{}{"o": "ua", "r": "5"}),
+			expected: true,
+		},
+		{
 			name:     "join message",
 			data:     testutil.MustMarshalJSON(map[string]interface{}{"o": "j", "d": "proj/db"}),
 			expected: false,
@@ -845,6 +851,55 @@ func TestLarkAuthBeforeRoutingAnswersEachRequest(t *testing.T) {
 	}
 	if got[0]["ac"] != "1" || got[1]["ae"] != "2" || got[2]["ac"] != "3" {
 		t.Errorf("answers should match their requests in order, got %v", got)
+	}
+}
+
+// signOut() sends UNAUTH ({"o":"ua"}). It must be answered under its own
+// request ID and leave the connection anonymous, or the SDK's signOut() never
+// resolves and the old user's rules keep applying.
+func TestLarkUnauthBeforeRoutingSignsOut(t *testing.T) {
+	server := &Server{authValidator: auth.NewMultiValidator(nil), ctx: context.Background()}
+	transport := NewMockTransport(backend.ProtocolWebSocket)
+	client := newTestClient(1, transport, ProtocolLark)
+	client.server = server
+	client.projectConfig = &db.Project{ID: "proj", SecretKey: "secret", AdminSecretKey: "admin-secret"}
+	client.projectReady = make(chan struct{})
+	close(client.projectReady)
+
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &auth.LarkCustomerClaims{
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
+		UID:              "user-1",
+	}).SignedString([]byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client.OnMessage([]byte(`{"o":"au","r":"1","t":"`+token+`"}`), true)
+	client.waitForAuth()
+	client.OnMessage([]byte(`{"o":"ua","r":"2"}`), true)
+	client.waitForAuth()
+
+	var got []map[string]interface{}
+	for _, sent := range transport.SentMessages() {
+		var m map[string]interface{}
+		if sonic.Unmarshal(sent.data, &m) == nil {
+			got = append(got, m)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("should have answered 2 requests, got %d: %v", len(got), got)
+	}
+	if got[0]["ac"] != "1" || got[0]["au"] != "user-1" {
+		t.Errorf("auth should be answered as user-1, got %v", got[0])
+	}
+	if got[1]["ac"] != "2" || got[1]["au"] != "" {
+		t.Errorf("unauth should be answered as anonymous, got %v", got[1])
+	}
+	if client.authToken != "" {
+		t.Errorf("unauth should clear the pending token, got %q", client.authToken)
+	}
+	if client.authInfo != nil {
+		t.Errorf("unauth should clear the validated auth, or routing connects as %q", client.authInfo.UID)
 	}
 }
 

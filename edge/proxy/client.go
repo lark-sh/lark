@@ -662,8 +662,9 @@ func (c *ClientConn) handleLarkMessage(data []byte) {
 		// We wait for AUTH before routing so CONNECT includes auth info
 		c.handleLarkJoinMessage(msg)
 
-	case "au":
-		// AUTH message - validate and send AuthAck
+	case "au", "ua":
+		// AUTH / UNAUTH message - validate and send AuthAck. UNAUTH carries no
+		// token, so it authenticates as anonymous.
 		c.handleLarkAuthMessage(msg, data)
 
 	default:
@@ -727,9 +728,8 @@ func (c *ClientConn) handleLarkJoinMessage(msg map[string]interface{}) {
 // handleLarkAuthMessage processes an AUTH message - validates and sends AuthAck
 func (c *ClientConn) handleLarkAuthMessage(msg map[string]interface{}, data []byte) {
 	// Extract token and request ID
-	if token, ok := msg["t"].(string); ok {
-		c.authToken = token
-	}
+	token, _ := msg["t"].(string)
+	c.authToken = token
 
 	// Validate and send response (async - waits for project config)
 	c.startAuth(data)
@@ -1158,8 +1158,11 @@ func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *b
 // If no token, returns anonymous auth with nil error
 // If token provided but validation fails, returns nil payload with error
 func (c *ClientConn) validateAuth(project *db.Project) (*backend.AuthPayload, error) {
-	// If no token, return anonymous
+	// If no token, return anonymous. Clear any earlier auth too: routing
+	// connects with c.authInfo, so a sign-out before routing must not leave
+	// the previous user's in place.
 	if c.authToken == "" {
+		c.authInfo = nil
 		return &backend.AuthPayload{
 			UID:      "",
 			Provider: "anonymous",
@@ -1360,6 +1363,7 @@ func (c *ClientConn) sendLarkAuthError(requestID, errMsg string) {
 // Precomputed byte slices for fast auth detection (no allocations)
 var (
 	larkAuthPattern      = []byte(`"o":"au"`)
+	larkUnauthPattern    = []byte(`"o":"ua"`)
 	firebaseAuthPattern  = []byte(`"a":"auth"`)
 	firebaseGauthPattern = []byte(`"a":"gauth"`)
 )
@@ -1373,7 +1377,7 @@ func (c *ClientConn) isAuthMessage(data []byte) bool {
 	}
 
 	if c.protocol == ProtocolLark {
-		if !bytes.Contains(header, larkAuthPattern) {
+		if !bytes.Contains(header, larkAuthPattern) && !bytes.Contains(header, larkUnauthPattern) {
 			return false
 		}
 	} else {
@@ -1390,7 +1394,7 @@ func (c *ClientConn) isAuthMessage(data []byte) bool {
 
 	if c.protocol == ProtocolLark {
 		op, _ := msg["o"].(string)
-		return op == "au"
+		return op == "au" || op == "ua"
 	}
 
 	// Firebase auth: {"t": "d", "d": {"a": "auth"|"gauth", ...}}
@@ -1421,7 +1425,8 @@ func (c *ClientConn) handleLateAuth(data []byte) {
 	var larkRequestID string
 
 	if c.protocol == ProtocolLark {
-		// Lark auth: {"o": "au", "t": "<token>", "r": "<requestId>"}
+		// Lark auth: {"o": "au", "t": "<token>", "r": "<requestId>"}; unauth
+		// ({"o": "ua", "r": ...}) has no token, so it signs out to anonymous.
 		token, _ = msg["t"].(string)
 		larkRequestID, _ = msg["r"].(string)
 	} else {
