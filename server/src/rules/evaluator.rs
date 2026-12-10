@@ -665,6 +665,77 @@ mod tests {
         assert!(!eval.can_write(&ctx).unwrap());
     }
 
+    // Firebase evaluates an array as an integer-keyed object, so rules written
+    // for `{"0": ...}` must accept the same data sent as a JSON array.
+    #[test]
+    fn test_write_array_validates_as_integer_keyed_object() {
+        let eval = make_rules(
+            r#"{
+            "rules": {
+                "rooms": {
+                    "$roomId": {
+                        ".write": "auth !== null",
+                        "bids": {
+                            ".validate": "newData.hasChildren()",
+                            "$index": {
+                                ".validate": "newData.hasChildren(['amount']) && newData.child('amount').isString()"
+                            }
+                        },
+                        "$other": { ".validate": false }
+                    }
+                }
+            }
+        }"#,
+        );
+        let auth = Some(Arc::new(AuthInfo::with_uid("user123".to_string())));
+        let write = |path: &str, new_data: Option<NewData>| RulesContext {
+            path: path.to_string(),
+            auth: auth.clone(),
+            new_data,
+            ..Default::default()
+        };
+        let update_at = |path: &str, updates: JsonValue| {
+            Some(NewData::from_update(
+                path.to_string(),
+                updates.as_object().unwrap().clone(),
+            ))
+        };
+
+        let bids = serde_json::json!([{"amount": "10"}, null, {"amount": "12"}]);
+        assert!(
+            eval.can_write(&write(
+                "/rooms/r1/bids",
+                set_at("/rooms/r1/bids", bids.clone())
+            ))
+            .unwrap()
+        );
+        assert!(
+            eval.can_write(&write(
+                "/rooms/r1",
+                update_at("/rooms/r1", serde_json::json!({"bids": bids}))
+            ))
+            .unwrap()
+        );
+
+        let bad = serde_json::json!([{"amount": 10}]);
+        assert!(
+            !eval
+                .can_write(&write(
+                    "/rooms/r1/bids",
+                    set_at("/rooms/r1/bids", bad.clone())
+                ))
+                .unwrap()
+        );
+        assert!(
+            !eval
+                .can_write(&write(
+                    "/rooms/r1",
+                    update_at("/rooms/r1", serde_json::json!({"bids": bad}))
+                ))
+                .unwrap()
+        );
+    }
+
     #[test]
     fn test_admin_bypass() {
         let eval = make_rules(r#"{"rules": {".read": false, ".write": false}}"#);

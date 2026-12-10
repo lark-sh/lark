@@ -937,12 +937,34 @@ impl std::fmt::Debug for NewData {
     }
 }
 
+/// Rules see a write as it will be stored: arrays as integer-keyed objects
+/// with null elements dropped (see the array contract in lark-blob's
+/// `arc_value.rs`), so `$index` rules and `hasChildren()` work on them as in
+/// Firebase.
+fn arrays_to_objects(value: JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Array(arr) => JsonValue::Object(
+            arr.into_iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(i, v)| (i.to_string(), arrays_to_objects(v)))
+                .collect(),
+        ),
+        JsonValue::Object(obj) => JsonValue::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, arrays_to_objects(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 impl NewData {
     /// Build NewData for a SET write.
     pub fn from_set(set_path: String, value: JsonValue) -> Self {
         let key = set_path.trim_start_matches('/').to_string();
         let mut map = serde_json::Map::new();
-        map.insert(key, value);
+        map.insert(key, arrays_to_objects(value));
         Self::Set {
             set_path,
             backing: Arc::new(map),
@@ -951,6 +973,10 @@ impl NewData {
 
     /// Build NewData for an UPDATE write.
     pub fn from_update(base_path: String, updates: serde_json::Map<String, JsonValue>) -> Self {
+        let updates = updates
+            .into_iter()
+            .map(|(k, v)| (k, arrays_to_objects(v)))
+            .collect();
         Self::Update {
             base_path,
             updates: Arc::new(updates),
