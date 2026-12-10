@@ -2,7 +2,9 @@
 ##
 ## On every PR, this posts a status check requiring the author to sign the
 ## Individual CLA by commenting the sign statement below. Signatures are recorded
-## in a JSON file in this repo (signatures/version1/cla.json).
+## in signatures/version1/cla.json on the cla-signatures branch. The bot commits
+## each new signature there directly; main's ruleset only allows changes through
+## a pull request, so the file can't live on main.
 ##
 
 name: CLA Assistant
@@ -32,7 +34,7 @@ jobs:
         with:
           path-to-signatures: 'signatures/version1/cla.json'
           path-to-document: 'https://github.com/lark-sh/lark/blob/main/docs/cla/individual-cla.md'
-          branch: 'main'
+          branch: 'cla-signatures'
           allowlist: 'dependabot[bot],github-actions[bot]'
           custom-notsigned-prcomment: 'Thanks for your pull request! Before we can merge it, please sign our [Individual Contributor License Agreement](https://github.com/lark-sh/lark/blob/main/docs/cla/individual-cla.md). You can sign by posting the comment below in this PR.'
           custom-pr-sign-comment: 'I have read the CLA Document and I hereby sign the CLA'
