@@ -1158,8 +1158,11 @@ func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *b
 // If no token, returns anonymous auth with nil error
 // If token provided but validation fails, returns nil payload with error
 func (c *ClientConn) validateAuth(project *db.Project) (*backend.AuthPayload, error) {
-	// If no token, return anonymous
+	// If no token, return anonymous. Clear any earlier auth too: routing
+	// connects with c.authInfo, so a sign-out before routing must not leave
+	// the previous user's in place.
 	if c.authToken == "" {
+		c.authInfo = nil
 		return &backend.AuthPayload{
 			UID:      "",
 			Provider: "anonymous",

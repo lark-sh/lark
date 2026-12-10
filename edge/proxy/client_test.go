@@ -898,6 +898,9 @@ func TestLarkUnauthBeforeRoutingSignsOut(t *testing.T) {
 	if client.authToken != "" {
 		t.Errorf("unauth should clear the pending token, got %q", client.authToken)
 	}
+	if client.authInfo != nil {
+		t.Errorf("unauth should clear the validated auth, or routing connects as %q", client.authInfo.UID)
+	}
 }
 
 // A first message over 16 KB arrives as a frame count and then its frames. The
