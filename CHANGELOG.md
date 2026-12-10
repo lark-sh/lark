@@ -6,17 +6,22 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-10
+
 ### Upgrading
 
 `sidecar.lark` moves to a new format. An older sidecar is ignored on first use, so its free space goes unused until the next full compaction. The blob and WAL formats haven't changed, and an older server ignores a new sidecar the same way.
 
 `lark-blob` callers pass the WAL sequence to `open_with_sidecar` and `apply_updates_with_sidecar`, and should call `finish_interrupted_flush` before reading a blob that may have crashed.
 
+The server ignores the `x` volatile flag on writes. To keep writes to a path out of storage, mark it `.volatile` in your rules.
+
 ### Security
 
 - lark-edge now builds with Go 1.27.4, which fixes an HTTP/1 server crash in `http.MaxBytesReader` (GO-2026-6859). The edge wraps request bodies in it on its public HTTP endpoints, so the crash was reachable.
 - Updated serde_json to 1.0.157 (RUSTSEC-2026-0650, RUSTSEC-2026-0649, RUSTSEC-2026-0659) and url to 2.5.9 (RUSTSEC-2026-0592). lark-server doesn't enable serde_json's `raw_value` feature or deserialize maps with `bool` keys, and it uses `url` only through `ureq`, for the coordinator URL the operator sets, so none of these were reachable; the update clears the advisories.
 - Refreshed the dashboard's and the sticky-notes example's npm lockfiles to pick up fixed versions of ws, cross-spawn, minimatch and typescript-eslint. The dashboard bundle includes only ws's browser stub, and the rest are build tools, so none of them ships in the edge image.
+
 ### Changed
 
 - `lark-server` deregisters from the coordinator on a graceful shutdown, so clients are routed away from it right away instead of until its heartbeat times out, which took about a minute. Proxies no longer write a heartbeat for a server they have no open connection to, so a server that stops without deregistering drops out of routing once `HEARTBEAT_TIMEOUT` passes, not after up to twice that.
@@ -46,8 +51,8 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 - A transaction's null condition passes on a path with no data on blob-backed databases. It used to fail on any path that had been read or checked, so a `transaction()` on an empty path retried until it gave up.
 - A set to null inside a transaction deletes the value. It used to be skipped, and the transaction was still acknowledged.
 - A native client that authenticates again, as when switching users, gets an answer under that request's ID. Before its first read or write it got no answer, and afterwards the answer carried the first auth's ID, so the client timed out either way. A rejected token there now gets an auth error.
-- Security rules see an array in a write as the integer-keyed object it is stored as, as Firebase does. `hasChildren()`, `child()` and `$index` rules found no children in an array, so writing `[{"amount": "10"}]` was denied by rules that accept `{"0": {"amount": "10"}}`.
-- A native client's `signOut()` signs the connection out. lark-edge didn't recognize its UNAUTH message, so the client never got an answer and the connection kept the previous user's auth. UNAUTH is now handled as an auth with no token: it is answered under its request ID and the connection becomes anonymous.
+- Security rules see an array in a write as the integer-keyed object it is stored as, as Firebase does. `hasChildren()`, `child()` and `$index` rules found no children in an array, so writing `[{"amount": "10"}]` was denied by rules that accept `{"0": {"amount": "10"}}`. (thanks @aharbick)
+- A native client's `signOut()` signs the connection out. lark-edge didn't recognize its UNAUTH message, so the client never got an answer and the connection kept the previous user's auth. UNAUTH is now handled as an auth with no token: it is answered under its request ID and the connection becomes anonymous. (thanks @aharbick)
 - A set to a path the rules mark `.volatile` gets an ack when it carries a request ID, as every Firebase SDK write does, and a NACK when it is over the volatile size limit. Firebase SDK clients used to wait forever for an answer. Native clients send volatile writes without a request ID and are unaffected.
 - A rules change reaches every database that loads afterwards. A server core kept a project's rules after its last database there unloaded, and rule changes are only sent to cores with a database loaded, so a database that loaded there later could run with the old rules until the server restarted. A core now drops a project's rules when it stops using them and fetches the current ones on the next load.
 - A Firebase SDK connection whose first operation is over 16 KB, such as a large `set()` before any read, connects normally. The edge looked for the database path in each 16 KB piece on its own, found none, and the connection never got past routing.
