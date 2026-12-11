@@ -2068,6 +2068,51 @@ fn test_eviction_rules_evaluation_promotes() {
     })
 }
 
+// --- Rules that need more promotions than any fixed retry count ---
+#[test]
+fn test_rules_promotion_per_child_of_large_write() {
+    block_on(async {
+        let items = |updated_at: u64| -> Value {
+            (0..200)
+                .map(|i| (format!("i{i}"), json!({"updated_at": updated_at})))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let (mut db, _dir) =
+            make_blob_backed_db(json!({"rooms": {"r": {"items": items(1)}}})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+
+        // Every item's .validate reads its stored value, which is still in the blob.
+        let rules = crate::rules::parse_rules(&json!({
+            "rules": {
+                ".write": true,
+                "rooms": {"$room": {"items": {"$item": {
+                    ".validate": "!data.exists() || newData.child('updated_at').val() >= data.child('updated_at').val()"
+                }}}}
+            }
+        }))
+        .unwrap();
+        db.set_rules(rules);
+
+        let set_msg = ClientMessage {
+            op: "s".to_string(),
+            path: Some("/rooms/r".to_string()),
+            value: Some(json!({"items": items(2)})),
+            request_id: Some("r1".to_string()),
+            ..Default::default()
+        };
+        let resp = db.handle_set("client1", &set_msg).await.unwrap();
+        assert!(resp.nack.is_none(), "Write should succeed. Got: {:?}", resp);
+        let val = db
+            .tree
+            .read()
+            .unwrap()
+            .get_value(&Path::parse("/rooms/r/items/i199/updated_at"));
+        assert_eq!(val, Some(json!(2)));
+    })
+}
+
 // --- Test 15: Transaction condition check after eviction ---
 #[test]
 fn test_eviction_transaction_condition_promotes() {

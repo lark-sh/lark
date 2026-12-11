@@ -6,6 +6,10 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- A write whose rules read the stored value of each child it touches, such as a `$item/.validate` comparing `newData` with `data`, is no longer denied when more than 50 of those children are only in the blob. The server loaded one such child per rules evaluation and gave up after 50; it now keeps loading as long as each evaluation asks for a new path. The same write succeeded on retry, because the first attempt had loaded 50 of them.
+
 ### Changed
 
 - `make up-release` pulls the published images before starting them, so a `latest` image cached from an earlier release no longer keeps running after a new one is published. If the pull fails, as when offline, it starts the images already on the machine.

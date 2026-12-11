@@ -417,17 +417,6 @@ pub fn broadcast_views_per_batch() -> usize {
 /// Metrics emission interval (only for active databases)
 const METRICS_EMIT_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Maximum number of retries when rules evaluation hits unloaded blob data.
-/// This handles rules that access many paths - each iteration
-/// loads one path from blob and retries evaluation.
-/// Max retries for the rules-eval promotion loop. Each iteration loads ONE
-/// path that a rule referenced and re-evaluates. Sized to accommodate
-/// rules with many distinct `data.*` / `root.*` / `newData.*` accesses.
-/// (Lazy `newData` post-refactor can also trigger promotions for
-/// tree-side siblings the UPDATE doesn't touch — each such access
-/// consumes one iteration.)
-const MAX_PROMOTION_RETRIES: usize = 50;
-
 /// How long a promoted path can remain idle before being evicted back to Sentinel.
 /// Eviction reclaims memory; re-promotion from blob + WAL replay restores the data.
 /// Default 300s; override via `set_eviction_idle_secs` at startup (driven by the

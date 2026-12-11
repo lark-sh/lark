@@ -40,8 +40,8 @@ impl Database {
     /// This is async because rules evaluation may hit sentinel/unloaded data that needs
     /// to be fetched from blob storage. Each fetch is async and yields to other databases.
     ///
-    /// The retry loop (MAX_PROMOTION_RETRIES) handles rules that access many
-    /// unloaded paths - each path is loaded from blob and we retry evaluation.
+    /// Rules that access unloaded paths are retried, loading one path from blob
+    /// each time, for as long as each retry asks for a path not loaded yet.
     pub(super) async fn can_read(
         &mut self,
         client_id: &str,
@@ -76,12 +76,19 @@ impl Database {
             query,
         };
 
-        // Retry loop for rules that access unloaded blob data.
-        // Each iteration loads one path from blob and retries evaluation.
-        for _attempt in 0..MAX_PROMOTION_RETRIES {
+        // A rule under a wildcard (`$item/.validate` reading `data.child(...)`)
+        // needs one promotion per child a write touches, so any fixed retry
+        // count denies large enough writes. Loading a path makes progress until
+        // the evaluator asks for one already loaded.
+        let mut loaded = std::collections::HashSet::new();
+        loop {
             match evaluator.can_read(&ctx) {
                 Ok(allowed) => return allowed,
                 Err(needs) => {
+                    if !loaded.insert(needs.path.clone()) {
+                        warn!(path, needs = %needs.path, "Rules eval asked again for a path it loaded (read)");
+                        return false;
+                    }
                     match self.load_from_blob(&needs.path).await {
                         Ok(did_promote) => {
                             if did_promote {
@@ -103,9 +110,6 @@ impl Database {
                 }
             }
         }
-
-        warn!(path, "Rules eval exceeded max retries for read");
-        false
     }
 
     /// Get a human-readable summary of a client's auth state for logging.
@@ -164,8 +168,8 @@ impl Database {
     /// This is async because rules evaluation may hit sentinel/unloaded data that needs
     /// to be fetched from blob storage. Each fetch is async and yields to other databases.
     ///
-    /// The retry loop (MAX_PROMOTION_RETRIES) handles rules that access many
-    /// unloaded paths - each path is loaded from blob and we retry evaluation.
+    /// Rules that access unloaded paths are retried, loading one path from blob
+    /// each time, for as long as each retry asks for a path not loaded yet.
     pub(super) async fn can_write(
         &mut self,
         client_id: &str,
@@ -206,9 +210,12 @@ impl Database {
             query: None, // Writes don't use query-based rules
         };
 
-        // Retry loop for rules that access unloaded blob data.
-        // Each iteration loads one path from blob and retries evaluation.
-        for _attempt in 0..MAX_PROMOTION_RETRIES {
+        // A rule under a wildcard (`$item/.validate` reading `data.child(...)`)
+        // needs one promotion per child a write touches, so any fixed retry
+        // count denies large enough writes. Loading a path makes progress until
+        // the evaluator asks for one already loaded.
+        let mut loaded = std::collections::HashSet::new();
+        loop {
             match evaluator.can_write(&ctx) {
                 Ok(allowed) => {
                     if !allowed {
@@ -230,6 +237,10 @@ impl Database {
                     return allowed;
                 }
                 Err(needs) => {
+                    if !loaded.insert(needs.path.clone()) {
+                        warn!(path, needs = %needs.path, "Rules eval asked again for a path it loaded (write)");
+                        return false;
+                    }
                     match self.load_from_blob(&needs.path).await {
                         Ok(did_promote) => {
                             if did_promote {
@@ -251,9 +262,6 @@ impl Database {
                 }
             }
         }
-
-        warn!(path, "Rules eval exceeded max retries for write");
-        false
     }
 
     /// Convert database AuthInfo to rules AuthInfo.
