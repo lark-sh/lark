@@ -57,6 +57,7 @@ impl Database {
             metrics_tx: None,
             promotion_stats: PromotionStats::new(),
             write_rate_limiter: WriteRateLimiter::new(),
+            max_rules_loads: max_rules_loads(),
         }
     }
 
@@ -110,6 +111,7 @@ impl Database {
             metrics_tx: None, // Set via set_metrics_tx() after creation
             promotion_stats: PromotionStats::new(),
             write_rate_limiter: WriteRateLimiter::new(),
+            max_rules_loads: max_rules_loads(),
         }
     }
 

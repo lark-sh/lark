@@ -13,7 +13,7 @@ pub use database::{
     read_blob_generation, set_broadcast_views_per_batch, set_db_batch_max_messages,
     set_db_batch_max_ms, set_eviction_idle_secs, set_fsync_on_wal_flush,
     set_max_on_disconnect_actions_per_client, set_max_on_disconnect_bytes_per_client,
-    set_max_transaction_ops, set_wal_sync_interval_ms, sidecar_path,
+    set_max_rules_loads, set_max_transaction_ops, set_wal_sync_interval_ms, sidecar_path,
 };
 pub use firebase_hash::{compute_firebase_hash, is_firebase_hash};
 pub use lark_blob::ArcValue;

@@ -414,19 +414,29 @@ pub fn broadcast_views_per_batch() -> usize {
     BROADCAST_VIEWS_PER_BATCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Most times one request's rules are evaluated while they wait on blob
+/// loads. A write's children are checked in one evaluation and report all
+/// their loads together, so this caps how many lookups the rules can chain
+/// (a path computed from a value that had to be loaded first), not the size
+/// of the write. Each evaluation of a write walks the whole write.
+const MAX_RULES_PASSES: usize = 50;
+
+/// Most paths one request's rules may load from the blob. Bounds how long a
+/// single write can hold its database when every child's rule reads data
+/// that isn't loaded. Default 1,000,000; override at startup via
+/// `set_max_rules_loads` (`LARK_MAX_RULES_LOADS`). Clamped to >= 1.
+pub static MAX_RULES_LOADS: AtomicUsize = AtomicUsize::new(1_000_000);
+
+pub fn set_max_rules_loads(n: usize) {
+    MAX_RULES_LOADS.store(n.max(1), Ordering::SeqCst);
+}
+
+pub fn max_rules_loads() -> usize {
+    MAX_RULES_LOADS.load(Ordering::Relaxed)
+}
+
 /// Metrics emission interval (only for active databases)
 const METRICS_EMIT_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Maximum number of retries when rules evaluation hits unloaded blob data.
-/// This handles rules that access many paths - each iteration
-/// loads one path from blob and retries evaluation.
-/// Max retries for the rules-eval promotion loop. Each iteration loads ONE
-/// path that a rule referenced and re-evaluates. Sized to accommodate
-/// rules with many distinct `data.*` / `root.*` / `newData.*` accesses.
-/// (Lazy `newData` post-refactor can also trigger promotions for
-/// tree-side siblings the UPDATE doesn't touch — each such access
-/// consumes one iteration.)
-const MAX_PROMOTION_RETRIES: usize = 50;
 
 /// How long a promoted path can remain idle before being evicted back to Sentinel.
 /// Eviction reclaims memory; re-promotion from blob + WAL replay restores the data.
@@ -942,6 +952,10 @@ pub struct Database {
 
     /// Per-database durable-write byte rate limiter (runaway-cost backstop).
     write_rate_limiter: WriteRateLimiter,
+
+    /// Most blob paths one request's rules may load, copied from
+    /// `max_rules_loads()` when the database is created.
+    max_rules_loads: usize,
 }
 
 /// Handle to interact with a database.

@@ -40,8 +40,9 @@ impl Database {
     /// This is async because rules evaluation may hit sentinel/unloaded data that needs
     /// to be fetched from blob storage. Each fetch is async and yields to other databases.
     ///
-    /// The retry loop (MAX_PROMOTION_RETRIES) handles rules that access many
-    /// unloaded paths - each path is loaded from blob and we retry evaluation.
+    /// Rules that access unloaded paths are evaluated again after the paths
+    /// they asked for are loaded, up to `MAX_RULES_PASSES` evaluations and the
+    /// database's `max_rules_loads` loads (see `load_for_rules`).
     pub(super) async fn can_read(
         &mut self,
         client_id: &str,
@@ -76,36 +77,84 @@ impl Database {
             query,
         };
 
-        // Retry loop for rules that access unloaded blob data.
-        // Each iteration loads one path from blob and retries evaluation.
-        for _attempt in 0..MAX_PROMOTION_RETRIES {
+        let mut loads = 0;
+        for _pass in 0..MAX_RULES_PASSES {
             match evaluator.can_read(&ctx) {
                 Ok(allowed) => return allowed,
                 Err(needs) => {
-                    match self.load_from_blob(&needs.path).await {
-                        Ok(did_promote) => {
-                            if did_promote {
-                                trace!(
-                                    path = %needs.path,
-                                    "Loading blob data for rules eval (read)"
-                                );
-                            }
-                            continue; // Retry evaluation
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to load blob data at {} for read {}: {}",
-                                needs.path, path, e
-                            );
-                            return false;
-                        }
+                    if !self
+                        .load_for_rules("read", path, vec![needs.path], &mut loads)
+                        .await
+                    {
+                        return false;
                     }
                 }
             }
         }
 
-        warn!(path, "Rules eval exceeded max retries for read");
+        warn!(
+            path,
+            passes = MAX_RULES_PASSES,
+            "Read denied: rules were still waiting on blob loads after the most evaluations allowed"
+        );
         false
+    }
+
+    /// Loads the paths one evaluation of a request's rules asked for, one at
+    /// a time, giving the core to other databases between loads when the
+    /// scheduler asks for it. `loads` counts the loads made for this request
+    /// so far.
+    ///
+    /// A path can be asked for again in a later evaluation: loading a path
+    /// replaces what was loaded below it, so a rule that reads a child and
+    /// then an ancestor of it needs the child loaded once more. Each such
+    /// load counts.
+    ///
+    /// Returns false, after a warning, when the request has to be denied
+    /// instead: a load fails, or the request would pass the database's
+    /// `max_rules_loads` cap.
+    async fn load_for_rules(
+        &mut self,
+        op: &'static str,
+        path: &str,
+        mut needed: Vec<String>,
+        loads: &mut usize,
+    ) -> bool {
+        // Many children can ask for the same path, such as a shared config
+        // node read by every item's rule. Sorting also loads an ancestor
+        // before its descendants, so loading it can't replace them.
+        needed.sort_unstable();
+        needed.dedup();
+
+        let max_loads = self.max_rules_loads;
+        if *loads + needed.len() > max_loads {
+            warn!(
+                op,
+                path,
+                loads = *loads,
+                needed = needed.len(),
+                max_loads,
+                "Request denied: its rules would load more blob paths than LARK_MAX_RULES_LOADS allows"
+            );
+            return false;
+        }
+
+        for needs in needed {
+            match self.load_from_blob(&needs).await {
+                Ok(did_promote) => {
+                    if did_promote {
+                        trace!(op, path = %needs, "Loaded blob data for rules eval");
+                    }
+                }
+                Err(e) => {
+                    warn!(op, path, needs = %needs, error = %e, "Request denied: failed to load blob data for its rules");
+                    return false;
+                }
+            }
+            *loads += 1;
+            glommio::yield_if_needed().await;
+        }
+        true
     }
 
     /// Get a human-readable summary of a client's auth state for logging.
@@ -164,8 +213,9 @@ impl Database {
     /// This is async because rules evaluation may hit sentinel/unloaded data that needs
     /// to be fetched from blob storage. Each fetch is async and yields to other databases.
     ///
-    /// The retry loop (MAX_PROMOTION_RETRIES) handles rules that access many
-    /// unloaded paths - each path is loaded from blob and we retry evaluation.
+    /// Rules that access unloaded paths are evaluated again after the paths
+    /// they asked for are loaded, up to `MAX_RULES_PASSES` evaluations and the
+    /// database's `max_rules_loads` loads (see `load_for_rules`).
     pub(super) async fn can_write(
         &mut self,
         client_id: &str,
@@ -206,9 +256,8 @@ impl Database {
             query: None, // Writes don't use query-based rules
         };
 
-        // Retry loop for rules that access unloaded blob data.
-        // Each iteration loads one path from blob and retries evaluation.
-        for _attempt in 0..MAX_PROMOTION_RETRIES {
+        let mut loads = 0;
+        for _pass in 0..MAX_RULES_PASSES {
             match evaluator.can_write(&ctx) {
                 Ok(allowed) => {
                     if !allowed {
@@ -230,29 +279,21 @@ impl Database {
                     return allowed;
                 }
                 Err(needs) => {
-                    match self.load_from_blob(&needs.path).await {
-                        Ok(did_promote) => {
-                            if did_promote {
-                                trace!(
-                                    path = %needs.path,
-                                    "Loading blob data for rules eval (write)"
-                                );
-                            }
-                            continue; // Retry evaluation
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to load blob data at {} for write {}: {}",
-                                needs.path, path, e
-                            );
-                            return false;
-                        }
+                    if !self
+                        .load_for_rules("write", path, needs.paths, &mut loads)
+                        .await
+                    {
+                        return false;
                     }
                 }
             }
         }
 
-        warn!(path, "Rules eval exceeded max retries for write");
+        warn!(
+            path,
+            passes = MAX_RULES_PASSES,
+            "Write denied: rules were still waiting on blob loads after the most evaluations allowed"
+        );
         false
     }
 
