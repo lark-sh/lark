@@ -420,6 +420,7 @@ Every setting is an environment variable; `lark-server` additionally accepts eac
 | `LARK_FSYNC_ON_WAL_FLUSH` | `--fsync-on-wal-flush` | `false` | `fdatasync` each WAL flush (`true`) vs. OS page cache only (`false`). Enable for durability across power loss. See [Durability](#durability). |
 | `LARK_MAX_SUBSCRIPTIONS_PER_CLIENT` | `--max-subscriptions-per-client` | `10000` | Max distinct listeners one client connection may hold on a database; further `SUBSCRIBE`s are NACKed with `too_many_subscriptions`. |
 | `LARK_MAX_TRANSACTION_OPS` | `--max-transaction-ops` | `1000` | Max operations in one transaction; larger transactions are NACKed with `payload_too_large`. |
+| `LARK_MAX_RULES_LOADS` | `--max-rules-loads` | `1000000` | Max blob paths one request's security rules may load; a request that needs more is denied with `permission_denied` and logged. |
 | `LARK_MAX_ON_DISCONNECT_ACTIONS_PER_CLIENT` | `--max-on-disconnect-actions-per-client` | `100` | Max onDisconnect actions one client connection may have registered at once; further registrations are NACKed with `payload_too_large`. |
 | `LARK_MAX_ON_DISCONNECT_BYTES_PER_CLIENT` | `--max-on-disconnect-bytes-per-client` | `1048576` | Max aggregate payload bytes across one client connection's onDisconnect actions. |
 | `LARK_MAX_RESPONSE_SIZE` | `--max-response-size` | `268435456` | Max bytes in one read response or initial subscription snapshot; larger reads are NACKed with `response_too_large`. The blob-subtree pre-check rejects at 1.5x this. |

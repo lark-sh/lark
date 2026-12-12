@@ -141,6 +141,11 @@ pub struct Args {
     #[arg(long, default_value = "1000", env = "LARK_MAX_TRANSACTION_OPS")]
     pub max_transaction_ops: usize,
 
+    /// Maximum paths one request's rules may load from the blob. Exceeding it
+    /// denies the request with `permission_denied` and logs a warning.
+    #[arg(long, default_value = "1000000", env = "LARK_MAX_RULES_LOADS")]
+    pub max_rules_loads: usize,
+
     /// Maximum onDisconnect actions one client connection may have registered
     /// at once. Exceeding it NACKs the onDisconnect with `payload_too_large`.
     #[arg(
@@ -305,6 +310,7 @@ fn main() {
     lark_server::db::set_fsync_on_wal_flush(args.fsync_on_wal_flush);
     lark_server::db::set_max_subscriptions_per_client(args.max_subscriptions_per_client);
     lark_server::db::set_max_transaction_ops(args.max_transaction_ops);
+    lark_server::db::set_max_rules_loads(args.max_rules_loads);
     lark_server::db::set_max_on_disconnect_actions_per_client(
         args.max_on_disconnect_actions_per_client,
     );

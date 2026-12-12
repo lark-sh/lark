@@ -39,7 +39,9 @@
 
 use super::expr::{EvalContext, EvalError, eval_bool};
 use super::parser::{CompiledExpr, RuleSet, parse_path};
-use super::snapshot::{AuthInfo, EmptyTree, LazySnapshot, NeedsPromotion, NewData, TreeGetter};
+use super::snapshot::{
+    AuthInfo, EmptyTree, LazySnapshot, NeedsPromotion, NeedsPromotions, NewData, TreeGetter,
+};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -155,8 +157,10 @@ impl Evaluator {
     /// Checks if the auth context can write to the given path.
     /// .write rules cascade - if granted at any ancestor, the write is allowed.
     /// .validate rules do NOT cascade - all applicable .validate rules must pass.
-    /// Returns Err(NeedsPromotion) if blob data needs to be loaded before evaluation can complete.
-    pub fn can_write(&self, ctx: &RulesContext) -> Result<bool, NeedsPromotion> {
+    /// Returns Err(NeedsPromotions) if blob data needs to be loaded before
+    /// evaluation can complete: every path the children of the write need, or
+    /// the one path a `.write` or ancestor `.validate` rule stopped at.
+    pub fn can_write(&self, ctx: &RulesContext) -> Result<bool, NeedsPromotions> {
         // Admin bypass
         if is_admin(&ctx.auth) {
             return Ok(true);
@@ -317,13 +321,18 @@ impl Evaluator {
     /// `full_new_data` is the whole write; it decides whether a child's
     /// newData is null (deleted), in which case the child and everything
     /// beneath it skip `.validate`.
+    ///
+    /// A child whose rule needs unloaded data doesn't stop the walk: its
+    /// path is recorded and the remaining children are still checked, so one
+    /// call reports every load the write's children need. A child that fails
+    /// on loaded data denies the write at once, whatever else is pending.
     fn validate_children(
         &self,
         ctx: &RulesContext,
         full_new_data: &NewData,
         path_segments: &[&str],
         captures: &HashMap<String, String>,
-    ) -> Result<bool, NeedsPromotion> {
+    ) -> Result<bool, NeedsPromotions> {
         let new_data = match &ctx.new_data {
             Some(nd) => nd,
             None => return Ok(true),
@@ -340,6 +349,7 @@ impl Evaluator {
             None => return Ok(true),
         };
 
+        let mut needs = NeedsPromotions::default();
         let writes = new_data.writes_at(&ctx.path);
         for (key, child_value) in writes {
             let child_path = format!("{}/{}", ctx.path, key);
@@ -360,8 +370,13 @@ impl Evaluator {
             };
 
             if let Some(child_rule_node) = child_node {
-                if !self.new_data_exists(full_new_data, ctx, &child_path)? {
-                    continue;
+                match self.new_data_exists(full_new_data, ctx, &child_path) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(n) => {
+                        needs.paths.push(n.path);
+                        continue;
+                    }
                 }
 
                 if let Some(ref validate_expr) = child_rule_node.validate {
@@ -376,9 +391,10 @@ impl Evaluator {
                         query: ctx.query.clone(),
                     };
 
-                    let valid = self.eval_expr(validate_expr, &child_ctx, &child_captures)?;
-                    if !valid {
-                        return Ok(false);
+                    match self.eval_expr(validate_expr, &child_ctx, &child_captures) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(false),
+                        Err(n) => needs.paths.push(n.path),
                     }
                 }
 
@@ -395,19 +411,25 @@ impl Evaluator {
                         query: ctx.query.clone(),
                     };
 
-                    if !self.validate_children(
+                    match self.validate_children(
                         &child_ctx,
                         full_new_data,
                         &child_segments,
                         &child_captures,
-                    )? {
-                        return Ok(false);
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(false),
+                        Err(n) => needs.paths.extend(n.paths),
                     }
                 }
             }
         }
 
-        Ok(true)
+        if needs.paths.is_empty() {
+            Ok(true)
+        } else {
+            Err(needs)
+        }
     }
 
     /// Returns whether `new_data` leaves a non-null value at `path`.
@@ -1193,5 +1215,93 @@ mod tests {
             ..Default::default()
         };
         assert!(!eval.can_read(&ctx4).unwrap());
+    }
+
+    /// Blob-backed tree for promotion tests. Paths in `unloaded` aren't
+    /// loaded yet; the rest read from `values`. Keys have no leading slash,
+    /// as `LazySnapshot` asks for them.
+    struct PartlyLoadedTree {
+        values: HashMap<String, JsonValue>,
+        unloaded: std::collections::HashSet<String>,
+    }
+
+    impl TreeGetter for PartlyLoadedTree {
+        fn get_value(&self, path: &str) -> Option<JsonValue> {
+            self.values.get(path.trim_start_matches('/')).cloned()
+        }
+        fn get_node_value(&self, path: &str) -> Option<JsonValue> {
+            self.get_value(path)
+        }
+        fn node_exists(&self, path: &str) -> bool {
+            self.values.contains_key(path.trim_start_matches('/'))
+        }
+        fn node_has_child(&self, path: &str, child_name: &str) -> bool {
+            let path = path.trim_start_matches('/');
+            self.values.contains_key(&format!("{path}/{child_name}"))
+        }
+        fn node_is_loaded(&self, path: &str) -> bool {
+            !self.unloaded.contains(path.trim_start_matches('/'))
+        }
+        fn is_blob_backed(&self) -> bool {
+            true
+        }
+    }
+
+    const UPDATED_AT_RULES: &str = r#"{"rules": {
+        ".write": true,
+        "items": {"$item": {
+            ".validate": "!data.exists() || newData.child('updated_at').val() >= data.child('updated_at').val()"
+        }}
+    }}"#;
+
+    fn items_write(tree: PartlyLoadedTree, updated_at: &[u64]) -> RulesContext {
+        let items: serde_json::Map<String, JsonValue> = updated_at
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (format!("i{i}"), serde_json::json!({"updated_at": t})))
+            .collect();
+        RulesContext {
+            path: "/items".to_string(),
+            root_tree: Some(Arc::new(tree)),
+            new_data: set_at("/items", JsonValue::Object(items)),
+            ..Default::default()
+        }
+    }
+
+    // One evaluation of a write reports the load every child needs, so the
+    // number of evaluations doesn't grow with the number of children.
+    #[test]
+    fn test_write_reports_every_child_needing_a_load() {
+        let eval = make_rules(UPDATED_AT_RULES);
+        let tree = PartlyLoadedTree {
+            values: HashMap::new(),
+            unloaded: (0..100).map(|i| format!("items/i{i}")).collect(),
+        };
+        let needs = eval
+            .can_write(&items_write(tree, &[2; 100]))
+            .expect_err("every item is unloaded");
+        let mut paths = needs.paths;
+        paths.sort();
+        let mut expected: Vec<String> = (0..100).map(|i| format!("items/i{i}")).collect();
+        expected.sort();
+        assert_eq!(paths, expected);
+    }
+
+    // A child that fails on loaded data denies the write even while other
+    // children are still waiting on loads.
+    #[test]
+    fn test_write_denied_by_loaded_child_while_others_need_loads() {
+        let eval = make_rules(UPDATED_AT_RULES);
+        let tree = PartlyLoadedTree {
+            values: [
+                ("items/i1".to_string(), serde_json::json!({"updated_at": 5})),
+                ("items/i1/updated_at".to_string(), serde_json::json!(5)),
+            ]
+            .into_iter()
+            .collect(),
+            unloaded: ["items/i0", "items/i2"].map(String::from).into(),
+        };
+        // i1 goes from 5 back to 2, which the rule rejects.
+        assert!(!eval.can_write(&items_write(tree, &[2, 2, 2])).unwrap());
     }
 }

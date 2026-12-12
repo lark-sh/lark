@@ -2068,6 +2068,111 @@ fn test_eviction_rules_evaluation_promotes() {
     })
 }
 
+// --- Rules that read the stored value of every child a write touches ---
+
+/// A blob-backed database holding room `r` with `n` items stored at
+/// `updated_at: 1`, and rules whose `$item/.validate` evaluates `validate`.
+/// None of the items are loaded, so each one the rules read needs a load.
+async fn room_with_stored_items(n: usize, validate: &str) -> (Database, tempfile::TempDir) {
+    let (mut db, dir) =
+        make_blob_backed_db(json!({"rooms": {"r": {"items": room_items(n, 1)}}})).await;
+    let (conn, _messages) = MockConnection::new();
+    db.add_client_internal("client1", None, "conn1", conn);
+    let rules = crate::rules::parse_rules(&json!({
+        "rules": {
+            ".write": true,
+            "rooms": {"$room": {"items": {"$item": {".validate": validate}}}}
+        }
+    }))
+    .unwrap();
+    db.set_rules(rules);
+    (db, dir)
+}
+
+fn room_items(n: usize, updated_at: u64) -> Value {
+    (0..n)
+        .map(|i| (format!("i{i}"), json!({"updated_at": updated_at})))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// A SET of room `r` with `n` items at `updated_at: 2`.
+fn set_room_items(n: usize, request_id: &str) -> ClientMessage {
+    ClientMessage {
+        op: "s".to_string(),
+        path: Some("/rooms/r".to_string()),
+        value: Some(json!({"items": room_items(n, 2)})),
+        request_id: Some(request_id.to_string()),
+        ..Default::default()
+    }
+}
+
+const UPDATED_AT_VALIDATE: &str =
+    "!data.exists() || newData.child('updated_at').val() >= data.child('updated_at').val()";
+
+// More children need a load than the rules may be evaluated times. The write
+// goes through, because one evaluation reports every child's load.
+#[test]
+fn test_rules_promotion_per_child_of_large_write() {
+    block_on(async {
+        let (mut db, _dir) = room_with_stored_items(200, UPDATED_AT_VALIDATE).await;
+        let resp = db
+            .handle_set("client1", &set_room_items(200, "r1"))
+            .await
+            .unwrap();
+        assert!(resp.nack.is_none(), "Write should succeed. Got: {:?}", resp);
+        let val = db
+            .tree
+            .read()
+            .unwrap()
+            .get_value(&Path::parse("/rooms/r/items/i199/updated_at"));
+        assert_eq!(val, Some(json!(2)));
+    })
+}
+
+// A write whose rules would load more blob paths than the database allows is
+// denied, and one within the cap goes through.
+#[test]
+fn test_rules_loads_over_cap_deny_the_write() {
+    block_on(async {
+        let (mut db, _dir) = room_with_stored_items(100, UPDATED_AT_VALIDATE).await;
+
+        // Each of the 100 items needs its own load.
+        db.max_rules_loads = 50;
+        let resp = db
+            .handle_set("client1", &set_room_items(100, "r1"))
+            .await
+            .unwrap();
+        assert_eq!(resp.error.as_deref(), Some(error::PERMISSION_DENIED));
+
+        db.max_rules_loads = 200;
+        let resp = db
+            .handle_set("client1", &set_room_items(100, "r2"))
+            .await
+            .unwrap();
+        assert!(resp.nack.is_none(), "Write should succeed. Got: {:?}", resp);
+    })
+}
+
+// Loading a path replaces what was loaded below it, so a rule that reads a
+// child and then an ancestor of it needs the child loaded again. The write
+// goes through.
+#[test]
+fn test_rules_reload_a_path_replaced_by_its_ancestor() {
+    block_on(async {
+        let (mut db, _dir) = room_with_stored_items(
+            2,
+            "data.child('updated_at').val() >= 1 && root.child('rooms').exists()",
+        )
+        .await;
+        let resp = db
+            .handle_set("client1", &set_room_items(2, "r1"))
+            .await
+            .unwrap();
+        assert!(resp.nack.is_none(), "Write should succeed. Got: {:?}", resp);
+    })
+}
+
 // --- Test 15: Transaction condition check after eviction ---
 #[test]
 fn test_eviction_transaction_condition_promotes() {

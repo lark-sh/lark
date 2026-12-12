@@ -292,7 +292,7 @@ let value = self.process_server_values(value, path_str);
 
 ### can_write() with Lazy Promotion
 
-Rules evaluation is synchronous, but accessing data that lives in the blob (or behind a Sentinel) requires async I/O. The system uses a retry loop: the rules engine signals which path it needs via `NeedsPromotion`, the database loads it, and evaluation retries.
+Rules evaluation is synchronous, but accessing data that lives in the blob (or behind a Sentinel) requires async I/O. The system uses a retry loop: the rules engine reports the paths it needs via `NeedsPromotions`, the database loads them, and evaluation retries. A `.write` rule or an ancestor `.validate` stops at the first unloaded path; the `.validate` rules of the write's children are checked independently, so one evaluation reports every child's load and the number of evaluations depends on how many lookups the rules chain together, not on the size of the write.
 
 ```rust
 async fn can_write(&mut self, client_id: &str, path: &str, new_data: Option<NewData>) -> bool {
@@ -312,16 +312,21 @@ async fn can_write(&mut self, client_id: &str, path: &str, new_data: Option<NewD
         ..Default::default()
     };
 
-    for _attempt in 0..MAX_PROMOTION_RETRIES {
+    let mut loads = 0;
+    for _pass in 0..MAX_RULES_PASSES {
         match evaluator.can_write(&ctx) {
             Ok(allowed) => return allowed,
-            Err(NeedsPromotion { path }) => {
-                self.load_from_blob(&path).await?;
-                // retry
+            Err(needs) => {
+                // Loads the paths one at a time, yielding between loads; denies
+                // (with a WARN) on a failed load or more than max_rules_loads
+                // loads for this request.
+                if !self.load_for_rules("write", path, needs.paths, &mut loads).await {
+                    return false;
+                }
             }
         }
     }
-    false
+    false  // still waiting after MAX_RULES_PASSES evaluations (logged)
 }
 ```
 

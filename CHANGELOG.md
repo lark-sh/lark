@@ -8,7 +8,16 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ### Changed
 
+- While a request's rules load data from the blob, other databases on the same core get their turn between loads.
 - `make up-release` pulls the published images before starting them, so a `latest` image cached from an earlier release no longer keeps running after a new one is published. If the pull fails, as when offline, it starts the images already on the machine.
+
+### Added
+
+- `LARK_MAX_RULES_LOADS` (default 1,000,000): the most blob paths one request's rules may load. A request that needs more is denied with `permission_denied` and a warning in the server log.
+
+### Fixed
+
+- A write whose rules read the stored value of each child it touches, such as a `$item/.validate` comparing `newData` with `data`, is no longer denied when more than 50 of those children are only in the blob. The rules stopped at the first child waiting on a load, loaded it and started over, and gave up after 50 rounds, so the same write succeeded on retry. They now check every child before loading what they need, so the number of rounds no longer depends on how many children the write has. (thanks @aharbick)
 
 ## [0.5.0] — 2026-12-10
 

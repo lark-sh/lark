@@ -27,7 +27,8 @@ mod snapshot;
 pub use evaluator::{Evaluator, RulesContext, default_rules};
 pub use parser::{CompiledExpr, RuleNode, RuleSet, parse_path};
 pub use snapshot::{
-    AuthInfo, EmptyTree, LazySnapshot, NeedsPromotion, NewData, Snapshot, TreeGetter,
+    AuthInfo, EmptyTree, LazySnapshot, NeedsPromotion, NeedsPromotions, NewData, Snapshot,
+    TreeGetter,
 };
 
 /// Parse rules from a JSON value.

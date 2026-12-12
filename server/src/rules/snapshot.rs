@@ -24,6 +24,25 @@ impl std::fmt::Display for NeedsPromotion {
 
 impl std::error::Error for NeedsPromotion {}
 
+/// Every unloaded path one evaluation of a write's rules ran into. The
+/// children of a write are validated independently, so a child waiting on a
+/// load doesn't stop its siblings from being checked: the caller loads all of
+/// these and evaluates again, and the number of evaluations depends on how
+/// many lookups the rules chain together, not on how many children the write
+/// has. A path can appear more than once.
+#[derive(Debug, Clone, Default)]
+pub struct NeedsPromotions {
+    pub paths: Vec<String>,
+}
+
+impl From<NeedsPromotion> for NeedsPromotions {
+    fn from(needs: NeedsPromotion) -> Self {
+        Self {
+            paths: vec![needs.path],
+        }
+    }
+}
+
 /// Maximum size (in bytes) of data that val() will return.
 /// Larger values return null to prevent memory exhaustion in rules.
 /// This protects against rules like: root.child('hugeCollection').val()
