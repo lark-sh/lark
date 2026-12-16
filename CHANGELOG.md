@@ -6,6 +6,8 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-16
+
 ### Changed
 
 - While a request's rules load data from the blob, other databases on the same core get their turn between loads.
