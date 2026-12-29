@@ -592,10 +592,11 @@ impl Database {
         // Remove all subscriptions for this client
         self.view_manager.unsubscribe_all(client_id);
 
-        // Note: We intentionally keep processed_writes/nacked_writes entries
-        // for the connection_id. If the client reconnects with the same
-        // connection_id, we need this history for deduplication.
+        // Note: We intentionally keep the processed_writes entry for the
+        // connection_id. A client that reconnects keeps its connection_id, and
+        // we need this history to recognize the writes it retries.
         // Memory is bounded by MAX_WRITES_PER_CONNECTION per connection.
+        self.nacked_writes.remove(client_id);
 
         // Remove client
         self.clients.remove(client_id);

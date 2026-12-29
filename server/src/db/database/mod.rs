@@ -910,12 +910,14 @@ pub struct Database {
 
     /// Write deduplication - tracks connection_id -> set of request_ids (in insertion order)
     /// Used to prevent duplicate writes on reconnect retry
-    /// Keeps last MAX_WRITES_PER_CONNECTION entries per connection
+    /// Keeps at least the last MAX_WRITES_PER_CONNECTION entries per connection
     processed_writes: HashMap<String, IndexSet<String>>,
 
-    /// Nacked writes - tracks connection_id -> set of request_ids (in insertion order)
+    /// Nacked writes - tracks client_id -> set of request_ids (in insertion order)
     /// Used to detect tainted writes (writes that depend on a nacked write)
-    /// Keeps last MAX_WRITES_PER_CONNECTION entries per connection
+    /// Keeps at least the last MAX_WRITES_PER_CONNECTION entries per client.
+    /// Removed when the client disconnects: one that reconnects retries every
+    /// write it has no answer for, and each is judged again.
     nacked_writes: HashMap<String, IndexSet<String>>,
 
     /// Template mode - if true, this database loads from a shared template
@@ -1073,8 +1075,8 @@ const INBOX_CHANNEL_SIZE: usize = 16384;
 /// database, and an unboxed InboxMessage would make that about 25 MB.
 pub type Inbox = Box<InboxMessage>;
 
-/// Maximum number of write request IDs to track per connection for deduplication.
-/// After this limit, oldest entries are evicted.
+/// How many of a connection's latest write request IDs are always tracked for
+/// deduplication. See `remember_write`.
 const MAX_WRITES_PER_CONNECTION: usize = 500;
 
 mod auth;

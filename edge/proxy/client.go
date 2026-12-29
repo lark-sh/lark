@@ -86,6 +86,8 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -194,6 +196,7 @@ type ClientConn struct {
 
 	// Lark protocol state
 	joinRequestID string // Request ID from join message (to send JoinAck)
+	connectionID  string // Kept across reconnects, for write deduplication
 
 	// Message buffer (before routing is complete)
 	bufferMu sync.Mutex
@@ -246,33 +249,36 @@ func (c *ClientConn) SwapTransport(newTransport ClientTransport) {
 	c.transport = newTransport
 }
 
-// connectionIDCounter is used to generate unique connection IDs
-var connectionIDCounter atomic.Int64
+// Limits on a connection ID a client sends back. IDs have been 20 or 22
+// characters; the rest is room to change the format.
+const (
+	minConnectionIDLen = 20
+	maxConnectionIDLen = 64
+)
 
-// generateConnectionID creates a unique connection ID for write deduplication
-// Format is similar to Firebase push IDs: timestamp-based + counter
+// generateConnectionID creates a connection ID for write deduplication. It is
+// random because a client that knows another's ID could make the server treat
+// that client's writes as already applied.
 func generateConnectionID() string {
-	// Use timestamp + counter for uniqueness
-	now := time.Now().UnixMilli()
-	counter := connectionIDCounter.Add(1)
+	var id [16]byte
+	rand.Read(id[:]) // Never returns an error; it crashes the program instead.
+	return base64.RawURLEncoding.EncodeToString(id[:])
+}
 
-	// Encode as base62-like string
-	const chars = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
-	var result [20]byte
-
-	// First 8 chars: timestamp (high bits first)
-	for i := 7; i >= 0; i-- {
-		result[i] = chars[now%64]
-		now /= 64
+// resumeConnectionID returns the ID for a client that joins with previousID,
+// the ID it was given last time. A client keeps one ID for as long as it
+// reconnects, so the server recognizes a write it retries, however many
+// attempts it took to get back. Returns a new ID if previousID isn't valid.
+func resumeConnectionID(previousID string) string {
+	if len(previousID) < minConnectionIDLen || len(previousID) > maxConnectionIDLen {
+		return generateConnectionID()
 	}
-
-	// Last 12 chars: counter + randomness
-	for i := 19; i >= 8; i-- {
-		result[i] = chars[counter%64]
-		counter /= 64
+	for _, r := range previousID {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
+			return generateConnectionID()
+		}
 	}
-
-	return string(result[:])
+	return previousID
 }
 
 // newClientConn creates a new client connection
@@ -692,6 +698,9 @@ func (c *ClientConn) handleLarkJoinMessage(msg map[string]interface{}) {
 		c.joinRequestID = reqID
 	}
 
+	previousID, _ := msg["pcid"].(string)
+	c.connectionID = resumeConnectionID(previousID)
+
 	// Parse "project/database" format to extract database ID
 	slashIdx := -1
 	for i := 0; i < len(path); i++ {
@@ -1027,6 +1036,18 @@ func (c *ClientConn) startRouting() {
 	}()
 }
 
+// connectMetadata builds the JSON metadata for CONNECT.
+func (c *ClientConn) connectMetadata() []byte {
+	var metadata map[string]interface{}
+	if c.protocol == ProtocolFirebase {
+		metadata = map[string]interface{}{"firebase": true, "hostname": c.hostname}
+	} else {
+		metadata = map[string]interface{}{"connection_id": c.connectionID}
+	}
+	data, _ := sonic.Marshal(metadata)
+	return data
+}
+
 // startRoutingWithProject continues routing with an already-fetched project config
 func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *backend.AuthPayload) {
 	// Safety check for tests where server may be nil
@@ -1090,24 +1111,13 @@ func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *b
 		authBytes = nil
 	}
 
-	// Build metadata for CONNECT
-	// For Firebase connections, include firebase: true and hostname
-	var metadataBytes []byte
-	if c.protocol == ProtocolFirebase {
-		metadata := map[string]interface{}{
-			"firebase": true,
-			"hostname": c.hostname,
-		}
-		metadataBytes, _ = sonic.Marshal(metadata)
-	}
-
 	// Send CONNECT to backend with auth info
 	// This also registers the client with the correct core based on database ID
 	connectPayload, err := backend.EncodeConnectPayload(&backend.ConnectPayload{
 		Protocol:   c.transport.TransportType(),
 		ProjectID:  c.projectID,
 		DatabaseID: c.databaseID,
-		Metadata:   metadataBytes,
+		Metadata:   c.connectMetadata(),
 		Auth:       authBytes,
 	})
 	if err != nil {
@@ -1217,14 +1227,11 @@ func (c *ClientConn) sendLarkJoinAck(project *db.Project) {
 	// Extract volatile paths from rules
 	volatilePaths := rules.GetVolatilePaths(project.RulesJSON)
 
-	// Generate connection ID for write deduplication
-	connectionID := generateConnectionID()
-
 	// Build response
 	response := map[string]interface{}{
 		"jc":  c.joinRequestID,
 		"vp":  volatilePaths,
-		"cid": connectionID,
+		"cid": c.connectionID,
 		"st":  time.Now().UnixMilli(),
 	}
 
