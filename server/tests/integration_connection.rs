@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TestServer, run_test};
+use common::{TestServer, TransactionOp, run_test};
 use serde_json::json;
 
 // =============================================================================
@@ -195,5 +195,97 @@ fn test_reconnect_with_previous_connection_id() {
 
         let val2 = client2.once("/data").await.expect("failed to read");
         assert_eq!(val2, json!("new-value"));
+    });
+}
+
+#[test]
+fn test_reconnect_retries_do_not_apply_increments_or_transactions_twice() {
+    run_test(|| async {
+        let server = TestServer::new();
+        let mut client = server.client();
+        client.connect("retry-db").await;
+        let connection_id = client.get_connection_id().unwrap().to_string();
+        client.set("/tx", 5).await.unwrap();
+
+        let increment = || json!({".sv": {"increment": 1}});
+        let transaction = || {
+            vec![
+                TransactionOp {
+                    op: "c".to_string(),
+                    path: "/tx".to_string(),
+                    value: Some(json!(5)),
+                    hash: None,
+                },
+                TransactionOp {
+                    op: "s".to_string(),
+                    path: "/tx".to_string(),
+                    value: Some(json!(6)),
+                    hash: None,
+                },
+            ]
+        };
+        client
+            .set_with_request_id("/count", increment(), "w1")
+            .await
+            .unwrap();
+        client
+            .transaction_with_request_id(transaction(), "w2")
+            .await
+            .unwrap();
+        client.disconnect().await;
+
+        // Two reconnects, as when the first one drops before its acks arrive.
+        for _ in 0..2 {
+            let mut client = server.client();
+            client
+                .connect_with_connection_id("retry-db", &connection_id)
+                .await;
+            client
+                .set_with_request_id("/count", increment(), "w1")
+                .await
+                .unwrap();
+            // Acked, not condition_failed: the client would run it again.
+            client
+                .transaction_with_request_id(transaction(), "w2")
+                .await
+                .unwrap();
+            assert_eq!(client.once("/count").await.unwrap(), json!(1));
+            assert_eq!(client.once("/tx").await.unwrap(), json!(6));
+            client.disconnect().await;
+        }
+    });
+}
+
+/// A client that missed a NACK retries the write and those that depend on it. If
+/// the write is allowed now, the ones after it must not be ignored.
+#[test]
+fn test_reconnect_judges_nacked_writes_again() {
+    run_test(|| async {
+        let server = TestServer::new();
+        let rules = |write: bool| json!({"rules": {".read": true, ".write": write}});
+        server.set_rules("taint-db", rules(false)).unwrap();
+        let mut client = server.client();
+        client.connect("taint-db").await;
+        let connection_id = client.get_connection_id().unwrap().to_string();
+        client
+            .set_with_pending_writes("/a", 1, "w1", None)
+            .await
+            .unwrap_err();
+        client.disconnect().await;
+
+        server.push_rules("taint-db", rules(true)).unwrap();
+        let mut client = server.client();
+        client
+            .connect_with_connection_id("taint-db", &connection_id)
+            .await;
+        client
+            .set_with_pending_writes("/a", 1, "w1", None)
+            .await
+            .unwrap();
+        client
+            .set_with_pending_writes("/b", 2, "w2", Some(vec!["w1".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(client.once("/").await.unwrap(), json!({"a": 1, "b": 2}));
     });
 }

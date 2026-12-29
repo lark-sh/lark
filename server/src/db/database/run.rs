@@ -1,5 +1,14 @@
 use super::*;
 
+/// Add a request ID to `set`, forgetting the oldest ones. Keeps at least the
+/// last MAX_WRITES_PER_CONNECTION. Dropping the oldest shifts the rest, so it's
+/// done once per MAX_WRITES_PER_CONNECTION writes.
+fn remember_write(set: &mut IndexSet<String>, request_id: &str) {
+    if set.insert(request_id.to_string()) && set.len() >= 2 * MAX_WRITES_PER_CONNECTION {
+        set.drain(..set.len() - MAX_WRITES_PER_CONNECTION);
+    }
+}
+
 impl Database {
     // =========================================================================
     // Write Deduplication
@@ -36,16 +45,10 @@ impl Database {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => return, // No connection ID = no deduplication
         };
-        let set = self.processed_writes.entry(connection_id).or_default();
-        // Only insert if not already present (IndexSet handles this)
-        if set.insert(request_id.to_string()) {
-            // Evict entries if over limit
-            // Use swap_remove_index (O(1)) instead of shift_remove_index (O(n))
-            // Order doesn't matter for deduplication - we just check membership
-            while set.len() > MAX_WRITES_PER_CONNECTION {
-                set.swap_remove_index(0);
-            }
-        }
+        remember_write(
+            self.processed_writes.entry(connection_id).or_default(),
+            request_id,
+        );
     }
 
     /// Check if a write is tainted (depends on a nacked write).
@@ -59,13 +62,9 @@ impl Database {
             Some(pw) if !pw.is_empty() => pw,
             _ => return false, // No pending writes = not tainted
         };
-        let connection_id = match self.get_client_connection_id(client_id) {
-            Some(id) if !id.is_empty() => id,
-            _ => return false, // No connection ID = can't check
-        };
-        let nacked_set = match self.nacked_writes.get(connection_id) {
+        let nacked_set = match self.nacked_writes.get(client_id) {
             Some(set) => set,
-            None => return false, // No nacked writes for this connection
+            None => return false, // No nacked writes for this client
         };
         for request_id in pending {
             if nacked_set.contains(request_id) {
@@ -80,18 +79,10 @@ impl Database {
         if request_id.is_empty() {
             return; // No request ID = no tracking
         }
-        let connection_id = match self.get_client_connection_id(client_id) {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => return, // No connection ID = no tracking
-        };
-        let set = self.nacked_writes.entry(connection_id).or_default();
-        if set.insert(request_id.to_string()) {
-            // Evict entries if over limit
-            // Use swap_remove_index (O(1)) instead of shift_remove_index (O(n))
-            while set.len() > MAX_WRITES_PER_CONNECTION {
-                set.swap_remove_index(0);
-            }
-        }
+        remember_write(
+            self.nacked_writes.entry(client_id.to_string()).or_default(),
+            request_id,
+        );
     }
 
     /// Drain all pending inbox messages and disconnect any clients with an error.
@@ -530,4 +521,21 @@ fn trim_message_update_keys(msg: &mut ClientMessage) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod remember_write_tests {
+    use super::*;
+
+    #[test]
+    fn forgets_the_oldest_writes_and_keeps_the_newest() {
+        let mut set = IndexSet::new();
+        for i in 1..=5 * MAX_WRITES_PER_CONNECTION {
+            remember_write(&mut set, &i.to_string());
+            assert!(set.len() < 2 * MAX_WRITES_PER_CONNECTION);
+            let oldest_kept = i.saturating_sub(MAX_WRITES_PER_CONNECTION - 1).max(1);
+            assert!(set.contains(&i.to_string()) && set.contains(&oldest_kept.to_string()));
+        }
+        assert!(!set.contains("1"));
+    }
 }

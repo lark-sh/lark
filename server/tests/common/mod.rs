@@ -1108,11 +1108,20 @@ impl TestClient {
 
     /// Execute a transaction.
     pub async fn transaction(&self, ops: Vec<TransactionOp>) -> Result<(), String> {
-        let request_id = self.next_request_id();
+        self.transaction_with_request_id(ops, &self.next_request_id())
+            .await
+    }
+
+    /// Execute a transaction with a specific request ID (for deduplication testing).
+    pub async fn transaction_with_request_id(
+        &self,
+        ops: Vec<TransactionOp>,
+        request_id: &str,
+    ) -> Result<(), String> {
         let msg = ClientMessage {
             op: op::TRANSACTION.to_string(),
             operations: Some(ops),
-            request_id: Some(request_id),
+            request_id: Some(request_id.to_string()),
             ..Default::default()
         };
 

@@ -190,7 +190,7 @@ The server determines transport type from connection ID prefixes (`kcp_`, `wt_`,
 
 ## Connection and Write Deduplication
 
-On join, the server generates a unique **connection ID** (a push ID) and returns it in the join response:
+On join, the server generates a unique **connection ID** and returns it in the join response. Treat it as an opaque string, and keep it private: another client that knows it could cause this one's writes to be ignored.
 
 ```json
 // Client joins (format: project/database)
@@ -200,7 +200,7 @@ On join, the server generates a unique **connection ID** (a push ID) and returns
 {"jc": "r1", "vp": ["players/*/position"], "cid": "-OhgLedGN0vr714Sh6PJ", "st": 1704067200000}
 ```
 
-On reconnect, clients can pass their **previous connection ID** to enable write deduplication:
+On reconnect, clients pass their **previous connection ID** to enable write deduplication. The join response returns the same ID, so a client keeps one for as long as it reconnects:
 
 ```json
 {"o": "j", "d": "myproject/room-123", "r": "r1", "pcid": "-OhgLedGN0vr714Sh6PJ"}
@@ -212,6 +212,10 @@ On reconnect, clients can pass their **previous connection ID** to enable write 
 3. On ack, client removes from pending
 4. On reconnect, client passes previous connection ID and retries unacked writes
 5. Server deduplicates using `(connectionID, requestID)` pairs - already-processed writes return ack without re-applying
+
+A client that passes its previous connection ID must not reuse a request ID it has already used for a write, or the server treats the new write as a retry and doesn't apply it.
+
+The server remembers at least the last 500 writes of each connection ID, in memory, for as long as the database stays loaded. A write retried after the database was unloaded or the server restarted is applied again.
 
 ## Local-First Writes and Tainted Write Detection
 
@@ -244,4 +248,4 @@ r3: set /bar = 3  (pw: [])      → ACK - different View, no tainted dependency
 **Error codes that do NOT record nacks:**
 - `condition_failed` - Transaction condition not met (client handles retry)
 
-Nacked write records are cleaned up after 5 minutes or on disconnect.
+Nacked write records are cleaned up on disconnect. A client that reconnects retries every write it has no answer for, and each is checked again.

@@ -1001,8 +1001,7 @@ impl CoreHandler {
             debug!("Client {} auth: anonymous", client.id);
         }
 
-        // Generate connection ID
-        let connection_id = crate::db::generate_push_id();
+        let connection_id = client.connection_id();
 
         // Create sender adapter. Arc (not Rc) is required by the `add_client`
         // API even though this runs in a single-threaded glommio executor.

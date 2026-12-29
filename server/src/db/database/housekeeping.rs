@@ -9,10 +9,9 @@ impl Database {
         // Keepalive is client-initiated (client sends "pi", server swallows it)
         // View manager handles its own cleanup via unsubscribe
 
-        // Note: processed_writes and nacked_writes are bounded per-connection
-        // (MAX_WRITES_PER_CONNECTION entries each). They evict oldest on insert.
-        // Entries are kept after disconnect so reconnecting clients still get
-        // deduplication protection.
+        // Note: processed_writes and nacked_writes are bounded per connection
+        // (see remember_write). processed_writes entries are kept after
+        // disconnect so reconnecting clients still get deduplication protection.
 
         // Attempt WAL recovery if in failed state
         // This runs every ~5s (housekeeping interval) and is cheap (one small write + sync)

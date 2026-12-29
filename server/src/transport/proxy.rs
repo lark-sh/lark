@@ -143,6 +143,19 @@ impl VirtualClient {
         }
     }
 
+    /// The ID that write deduplication goes by. A native client keeps the one
+    /// the edge gave it when it reconnects, so a write it retries is
+    /// recognized. Other clients, and any that come through an edge that
+    /// doesn't send one, get a new ID for each connection.
+    pub fn connection_id(&self) -> String {
+        self.metadata
+            .get("connection_id")
+            .and_then(|id| id.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(crate::db::generate_push_id)
+    }
+
     /// Compress data if above threshold, returning (data, compressed_flag)
     fn maybe_compress(data: Bytes) -> (Bytes, bool) {
         if data.len() < COMPRESSION_THRESHOLD {
@@ -1411,6 +1424,19 @@ impl<H: ProxyHandler + 'static> ProxyListener<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_connection_id_comes_from_the_edge() {
+        let mut client = VirtualClient::new_for_test(1, "proj", "db");
+        // Without one, each connection gets its own.
+        assert_ne!(client.connection_id(), client.connection_id());
+        for (value, kept) in [(json!("from-the-edge"), true), (json!(""), false)] {
+            client.metadata.insert("connection_id".to_string(), value);
+            assert_eq!(client.connection_id() == "from-the-edge", kept);
+            assert!(!client.connection_id().is_empty());
+        }
+    }
 
     #[test]
     fn test_proxy_auth_info_default() {

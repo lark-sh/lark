@@ -6,6 +6,15 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- A write that a Lark SDK client retries after reconnecting is no longer applied twice. If the connection dropped after the server applied a write but before its ack arrived, an increment counted twice, and a `transaction()` ran again on its own result. The edge now gives a reconnecting client its previous connection ID back and passes it to the server, which already had the check. Existing SDK versions send what's needed. Both `lark-edge` and `lark-server` need this release. Firebase SDK clients retry writes with nothing that identifies them, so their increments can still count twice.
+- Write deduplication and tainted write detection work past a connection's first 500 writes. From then on, each new write replaced the one before it in the list of recent writes, so the latest ones were forgotten first.
+
+### Changed
+
+- Connection IDs are random. They were a timestamp and a counter, so they could be guessed, and two edges could give out the same one. That didn't matter while the server ignored them.
+
 ## [0.5.1] — 2026-12-16
 
 ### Changed

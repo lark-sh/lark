@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -536,6 +537,52 @@ func TestClientLarkJoinMessage(t *testing.T) {
 	// Check that join request ID was extracted
 	if client.joinRequestID != "r1" {
 		t.Errorf("joinRequestID: got %q, want %q", client.joinRequestID, "r1")
+	}
+}
+
+// The server recognizes a write retried after a reconnect by the client's
+// connection ID, so the client has to get the same one back, and the server has
+// to be told it.
+func TestLarkReconnectKeepsConnectionID(t *testing.T) {
+	join := func(previousID interface{}) string {
+		transport := NewMockTransport(backend.ProtocolWebSocket)
+		client := newTestClient(1, transport, ProtocolLark)
+		client.projectID = "proj"
+		msg := map[string]interface{}{"o": "j", "d": "proj/db", "r": "r1"}
+		if previousID != nil {
+			msg["pcid"] = previousID
+		}
+		client.projectReady = make(chan struct{}) // Left open, so the async JoinAck waits
+		client.handleLarkMessage(testutil.MustMarshalJSON(msg))
+		client.sendLarkJoinAck(&db.Project{ID: "proj"})
+
+		var ack, metadata map[string]interface{}
+		if err := sonic.Unmarshal(transport.SentMessages()[0].data, &ack); err != nil {
+			t.Fatal(err)
+		}
+		if err := sonic.Unmarshal(client.connectMetadata(), &metadata); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := ack["cid"].(string)
+		if id == "" || metadata["connection_id"] != id {
+			t.Fatalf("client was given %q, server was told %v", id, metadata["connection_id"])
+		}
+		return id
+	}
+
+	first := join(nil)
+	if second := join(nil); second == first {
+		t.Errorf("two clients share the ID %q", first)
+	}
+	for _, id := range []string{first, "-OhgLedGN0vr714Sh6PJ"} {
+		if got := join(id); got != id {
+			t.Errorf("reconnecting with %q: got %q", id, got)
+		}
+	}
+	for _, id := range []interface{}{"", "short", strings.Repeat("a", 65), "not valid because of spaces", 42} {
+		if got := join(id); got == id {
+			t.Errorf("accepted the invalid ID %v", id)
+		}
 	}
 }
 

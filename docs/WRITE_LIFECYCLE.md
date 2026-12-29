@@ -264,7 +264,7 @@ if self.is_write_processed(&msg.client_id, &request_id) {
 }
 ```
 
-The `processed_writes` HashMap stores an `IndexSet<String>` per connection, bounded to 500 entries with O(1) eviction via `swap_remove`.
+The `processed_writes` HashMap stores an `IndexSet<String>` per connection ID. It always holds the last 500 writes, and evicts older ones in batches. A client that reconnects keeps its connection ID, so the entry outlives the connection.
 
 ### Value Processing
 
@@ -784,7 +784,7 @@ fn flush_volatile_slow(&mut self) {
 | **writes_at validate** | `rules/snapshot.rs` | `.validate` fires only on children being written, not on tree-existing untouched siblings |
 | **Message batching** | `proxy.rs` | 256KB or 3ms → reduced syscalls |
 | **View batch processing** | `database/broadcast.rs` | 10 views per batch (`LARK_BROADCAST_VIEWS_PER_BATCH`), yield between |
-| **Deduplication** | `database/run.rs` | IndexSet with O(1) eviction |
+| **Deduplication** | `database/run.rs` | IndexSet; the oldest entries are evicted in batches |
 
 ## Latency Tracking
 
