@@ -230,6 +230,60 @@ fn test_storage_worker_compacts_after_rotation() {
     });
 }
 
+/// A backup from before a compaction, with the WAL files kept since, gives every
+/// write. This is what keeping them is for (docs/DEPLOYMENT.md).
+#[test]
+#[ignore] // Slow test — writes 5MB+ to trigger rotation
+fn test_an_old_backup_and_the_kept_wal_files_restore_everything() {
+    run_test(|| async {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().to_str().unwrap();
+        write_test_blob(
+            data_dir,
+            "test-project",
+            "backup-db",
+            &ArcValue::from_value(json!({"initial": "data"})),
+        );
+        let blob = temp_dir.path().join("test-project/backup-db/blob.lark");
+        let backup = std::fs::read(&blob).unwrap();
+        let open = || async {
+            let server = TestServer::with_persistence(data_dir);
+            server
+                .set_rules_with_ephemeral(
+                    "test-project",
+                    json!({"rules": {".read": true, ".write": true}}),
+                    false,
+                )
+                .unwrap();
+            let mut client = server.client();
+            client.connect("test-project/backup-db").await;
+            (server, client)
+        };
+
+        let (server, mut client) = open().await;
+        trigger_rotation_and_wait(&client).await;
+        client.set("/later", json!("not compacted")).await.unwrap();
+        let expected = client.once("/").await.unwrap();
+        assert!(read_sequence(data_dir, "test-project", "backup-db") > 0);
+        client.disconnect().await;
+        server.shutdown().await;
+        glommio::timer::sleep(Duration::from_millis(200)).await;
+
+        // Put back the backup, which has no sidecar or sequence file yet.
+        std::fs::write(&blob, backup).unwrap();
+        for name in ["sidecar.lark", "sequence"] {
+            std::fs::remove_file(blob.with_file_name(name)).unwrap();
+        }
+
+        let (_server, mut client) = open().await;
+        assert!(
+            client.once("/").await.unwrap() == expected,
+            "data is missing"
+        );
+        client.disconnect().await;
+    });
+}
+
 /// Set a WAL file's last write to longer ago than the default retention period.
 fn make_old(path: &std::path::Path) {
     let file = std::fs::File::options().write(true).open(path).unwrap();
