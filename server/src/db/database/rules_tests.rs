@@ -361,6 +361,78 @@ fn a_negative_query_limit_is_refused() {
     })
 }
 
+/// The rules see every parameter of a query, so a read that would leave one out
+/// is refused before they do.
+#[test]
+fn rules_only_approve_the_query_that_is_served() {
+    block_on(async {
+        let data = json!({"l": {"a": 1, "b": 2, "c": 3, "d": 4}});
+        for (rule, query, extra) in [
+            (
+                "query.limitToLast === 1",
+                json!({"limitToLast": 1}),
+                json!({"limitToFirst": 100}),
+            ),
+            (
+                "query.startAt >= 3",
+                json!({"startAfter": 3}),
+                json!({"startAtKey": ""}),
+            ),
+            (
+                "query.startAt >= 3",
+                json!({"startAt": 3}),
+                json!({"equalTo": 1}),
+            ),
+            (
+                "query.endAt === 2",
+                json!({"endBefore": 2}),
+                json!({"endAtKey": "z"}),
+            ),
+            (
+                "query.endAt === 2",
+                json!({"endAt": 2}),
+                json!({"equalToKey": "d"}),
+            ),
+            (
+                "query.equalTo === 1",
+                json!({"equalTo": 1}),
+                json!({"sh": true}),
+            ),
+        ] {
+            let rules = json!({"l": {".read": format!("query.orderByValue && {rule}")}});
+            let message = |op: &str, parts: &[&Value]| {
+                let mut msg = json!({"o": op, "p": "/l", "orderBy": "value"});
+                for part in parts {
+                    for (key, value) in part.as_object().unwrap() {
+                        msg[key] = value.clone();
+                    }
+                }
+                msg
+            };
+            for op in ["o", "sb"] {
+                // Only a one-time read can be shallow.
+                if op == "sb" && extra.get("sh").is_some() {
+                    continue;
+                }
+                let mut f = Fixture::new(rules.clone(), data.clone());
+                assert_eq!(f.send(message(op, &[])).await, DENIED, "{op} {rule}");
+                let both = message(op, &[&query, &extra]);
+                assert_eq!(f.send(both.clone()).await, INVALID, "{both}");
+                assert_eq!(f.send(message(op, &[&query])).await, OK, "{op} {query}");
+            }
+        }
+
+        // A shallow read without a query still works, with or without a tag.
+        let mut f = Fixture::new(json!({".read": true}), data.clone());
+        for msg in [
+            json!({"o": "o", "p": "/l", "sh": true}),
+            json!({"o": "o", "p": "/l", "sh": true, "tag": 1}),
+        ] {
+            assert_eq!(f.send(msg.clone()).await, OK, "{msg}");
+        }
+    })
+}
+
 // =============================================================================
 // Requests with several writes are checked against what they leave together
 // =============================================================================
