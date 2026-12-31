@@ -137,10 +137,12 @@ const outboxMsgOverhead = 64
 
 // Defaults used when a ClientConn has no server (tests). Production values
 // come from config: CLIENT_OUTBOX_MAX_BYTES, CLIENT_OUTBOX_WARN_BYTES,
-// CLIENT_WRITE_DEADLINE, CLIENT_WRITE_MIN_BYTES_PER_SEC.
+// CLIENT_PREROUTING_MAX_BYTES, CLIENT_WRITE_DEADLINE,
+// CLIENT_WRITE_MIN_BYTES_PER_SEC.
 const (
 	defaultClientOutboxMaxBytes      int64 = 256 * 1024 * 1024
 	defaultClientOutboxWarnBytes     int64 = 64 * 1024 * 1024
+	defaultClientPreroutingMaxBytes  int64 = 64 * 1024 * 1024
 	defaultClientWriteDeadline             = 10 * time.Second
 	defaultClientWriteMinBytesPerSec int64 = 64 * 1024
 )
@@ -202,7 +204,8 @@ type ClientConn struct {
 	// Message buffer (before routing is complete)
 	bufferMu    sync.Mutex
 	buffer      [][]byte
-	routingFrom int // How many buffered messages were looked at before routing started
+	bufferBytes int64 // Size of what is in buffer (payload + overhead)
+	routingFrom int   // How many buffered messages were looked at before routing started
 
 	// A Firebase message being reassembled before routing: the frames still to
 	// come, those received and their total size. Read goroutine only.
@@ -222,7 +225,9 @@ type ClientConn struct {
 type ClientTransport interface {
 	// Send sends a message to the client
 	Send(data []byte, reliable bool) error
-	// Close closes the connection
+	// Close closes the connection. It must not wait for a Send in progress:
+	// the backend read loop, which serves every client, closes ones that have
+	// stopped taking bytes.
 	Close() error
 	// TransportType returns the transport protocol type (for wire protocol)
 	TransportType() byte
@@ -633,7 +638,7 @@ func (c *ClientConn) OnMessage(data []byte, reliable bool) {
 		// Buffer messages while routing
 		c.bufferMu.Lock()
 		if c.State() == StateRouting {
-			c.buffer = append(c.buffer, data)
+			c.bufferMessageLocked(data)
 			c.bufferMu.Unlock()
 			return
 		}
@@ -646,6 +651,43 @@ func (c *ClientConn) OnMessage(data []byte, reliable bool) {
 
 	case StateClosing:
 		// Ignore
+	}
+}
+
+// bufferMessage holds a message until the client is connected to its backend.
+// If that would exceed the limit it drops the client and returns false.
+func (c *ClientConn) bufferMessage(data []byte) bool {
+	c.bufferMu.Lock()
+	defer c.bufferMu.Unlock()
+	return c.bufferMessageLocked(data)
+}
+
+// bufferMessageLocked is bufferMessage for a caller that holds bufferMu.
+func (c *ClientConn) bufferMessageLocked(data []byte) bool {
+	maxBytes := defaultClientPreroutingMaxBytes
+	if c.server != nil && c.server.config != nil && c.server.config.ClientPreroutingMaxBytes > 0 {
+		maxBytes = c.server.config.ClientPreroutingMaxBytes
+	}
+	size := int64(len(data)) + outboxMsgOverhead
+	if c.bufferBytes+size > maxBytes {
+		c.Kick("sent too much before being routed",
+			"buffered_bytes", c.bufferBytes, "buffered_messages", len(c.buffer),
+			"message_bytes", len(data), "max_bytes", maxBytes)
+		c.buffer = nil
+		return false
+	}
+	c.buffer = append(c.buffer, data)
+	c.bufferBytes += size
+	return true
+}
+
+// unbufferLast takes back the last buffered message, which isn't for the backend.
+func (c *ClientConn) unbufferLast() {
+	c.bufferMu.Lock()
+	defer c.bufferMu.Unlock()
+	if last := len(c.buffer) - 1; last >= 0 {
+		c.bufferBytes -= int64(len(c.buffer[last])) + outboxMsgOverhead
+		c.buffer = c.buffer[:last]
 	}
 }
 
@@ -675,9 +717,9 @@ func (c *ClientConn) handleConnectedMessage(data []byte) {
 // handleLarkMessage handles a modern Lark protocol message
 func (c *ClientConn) handleLarkMessage(data []byte) {
 	// Always buffer the message - backend needs all messages
-	c.bufferMu.Lock()
-	c.buffer = append(c.buffer, data)
-	c.bufferMu.Unlock()
+	if !c.bufferMessage(data) {
+		return
+	}
 
 	// Parse JSON to peek at message type
 	var msg map[string]interface{}
@@ -833,9 +875,9 @@ func (c *ClientConn) handleFirebaseMessage(data []byte) {
 	// Buffer ALL messages - proxy is transparent, but we forward everything.
 	// The frames of a chunked message are buffered as they arrive; the backend
 	// reassembles them itself.
-	c.bufferMu.Lock()
-	c.buffer = append(c.buffer, data)
-	c.bufferMu.Unlock()
+	if !c.bufferMessage(data) {
+		return
+	}
 
 	// A message over 16 KB arrives as a frame count, then that many frames
 	// whose concatenation is the message. Look at it once the last one is in.
@@ -915,11 +957,7 @@ func (c *ClientConn) peekFirebaseMessage(data []byte) {
 			// We don't need to do anything special here, just log it
 			logger.Debug("Received SWITCH_ACK", "client_id", c.id)
 			// Remove from buffer - this is a local control message, don't forward
-			c.bufferMu.Lock()
-			if len(c.buffer) > 0 {
-				c.buffer = c.buffer[:len(c.buffer)-1]
-			}
-			c.bufferMu.Unlock()
+			c.unbufferLast()
 			return
 
 		case "n":
@@ -929,11 +967,7 @@ func (c *ClientConn) peekFirebaseMessage(data []byte) {
 			logger.Debug("Received END_TRANSMISSION", "client_id", c.id)
 
 			// Remove from buffer - this is a local control message, don't forward
-			c.bufferMu.Lock()
-			if len(c.buffer) > 0 {
-				c.buffer = c.buffer[:len(c.buffer)-1]
-			}
-			c.bufferMu.Unlock()
+			c.unbufferLast()
 
 			// Send END_TRANSMISSION response
 			endTx := map[string]interface{}{
@@ -1203,10 +1237,14 @@ func (c *ClientConn) flushBuffer() {
 		logger.Debug("Flushing buffered messages", "client_id", c.id, "count", len(c.buffer))
 	}
 	for i, msg := range c.buffer {
+		if c.State() == StateClosing {
+			break
+		}
 		// Auth from before routing started is already in the CONNECT.
 		c.forwardMessage(msg, i >= c.routingFrom)
 	}
 	c.buffer = nil
+	c.bufferBytes = 0
 
 	c.SetState(StateForwarding)
 }
@@ -1557,7 +1595,9 @@ func (c *ClientConn) sendFirebaseAuthError(requestID int, message string) {
 // for WebSocket/WebTransport), but this catches any gaps.
 const maxForwardSize = 300 * 1024 * 1024 // 300MB
 
-// forwardToBackend forwards a message to the backend
+// forwardToBackend forwards a message to the backend. If it can't be queued the
+// client is dropped, so that it finds out: once reconnected, it sends the
+// writes that were never acknowledged again.
 func (c *ClientConn) forwardToBackend(data []byte) {
 	be := c.backend.Load()
 	if be == nil {
@@ -1576,7 +1616,7 @@ func (c *ClientConn) forwardToBackend(data []byte) {
 		Payload:  data,
 	})
 	if err != nil {
-		logger.Error("Forward error", "client_id", c.id, "error", err)
+		c.Kick("message not forwarded", "error", err, "message_bytes", len(data))
 	}
 }
 

@@ -44,6 +44,7 @@ import (
 	"encoding/binary"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lark-sh/lark/edge/backend"
@@ -59,8 +60,8 @@ type WebTransportConn struct {
 	client  *ClientConn
 	port    int
 
-	writeMu sync.Mutex
-	closed  bool
+	writeMu sync.Mutex // held during a write
+	closed  atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -88,7 +89,7 @@ func (t *WebTransportConn) Send(data []byte, reliable bool) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 
-	if t.closed {
+	if t.closed.Load() {
 		return nil
 	}
 
@@ -127,19 +128,25 @@ func (t *WebTransportConn) sendDatagram(data []byte) error {
 	return t.session.SendDatagram(data)
 }
 
-// Close closes the connection
+// Close closes the connection. It doesn't block: closing the session waits for
+// it to wind down.
 func (t *WebTransportConn) Close() error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	if t.closed {
+	if t.closed.Swap(true) {
 		return nil
 	}
-	t.closed = true
 	t.cancel()
 
-	t.stream.Close()
-	return t.session.CloseWithError(0, "closed")
+	go func() {
+		if t.writeMu.TryLock() {
+			t.stream.Close()
+			t.writeMu.Unlock()
+		} else {
+			// A write is in progress, and Close must not be called during one.
+			t.stream.CancelWrite(0)
+		}
+		t.session.CloseWithError(0, "closed")
+	}()
+	return nil
 }
 
 // TransportType returns the transport protocol type

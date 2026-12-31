@@ -53,6 +53,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -67,8 +68,8 @@ type WebSocketTransport struct {
 	conn   *websocket.Conn
 	client *ClientConn
 
-	writeMu sync.Mutex
-	closed  bool
+	writeMu sync.Mutex // held during a write
+	closed  atomic.Bool
 }
 
 // NewWebSocketTransport creates a new WebSocket transport
@@ -88,7 +89,7 @@ func (t *WebSocketTransport) Send(data []byte, reliable bool) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 
-	if t.closed {
+	if t.closed.Load() {
 		return nil
 	}
 
@@ -105,17 +106,13 @@ func (t *WebSocketTransport) writeDeadline(payloadLen int) time.Duration {
 	return defaultClientWriteDeadline
 }
 
-// Close closes the connection
+// Close closes the connection, which makes a write in progress fail. It doesn't
+// block: closing a TLS connection can wait for the client to take a last alert.
 func (t *WebSocketTransport) Close() error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	if t.closed {
-		return nil
+	if !t.closed.Swap(true) {
+		go t.conn.Close()
 	}
-	t.closed = true
-
-	return t.conn.Close()
+	return nil
 }
 
 // TransportType returns the transport protocol type
@@ -172,7 +169,7 @@ func (t *WebSocketTransport) pingLoop() {
 		select {
 		case <-ticker.C:
 			t.writeMu.Lock()
-			if t.closed {
+			if t.closed.Load() {
 				t.writeMu.Unlock()
 				return
 			}
