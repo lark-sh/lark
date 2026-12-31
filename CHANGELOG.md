@@ -6,6 +6,28 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+## [0.6.1] — 2027-01-01
+
+### Upgrading
+
+**The server now deletes old WAL files.** The first time each database loads after the upgrade, WAL files that are already in the blob and were last written more than 7 days ago are removed. If something else archives those files, set `LARK_WAL_RETENTION_DAYS=off` before you upgrade.
+
+**Check rules that compare a query's limit or range**, such as `query.limitToFirst <= 100`. Reads that leave the limit out are now denied. To keep allowing them, add `query.limitToFirst === null ||`.
+
+### Security
+
+- A rule that compares `query.limitToFirst`, `query.limitToLast`, `query.startAt`, `query.endAt` or `query.equalTo` with `<`, `<=`, `>` or `>=` now needs the query to have that bound. A missing one counted as 0, so `query.limitToFirst <= 100` allowed a read with no limit.
+- Repeating a condition in a transaction no longer copies and hashes the stored value each time, which let a client with read access to a large value hold up its database.
+
+### Added
+
+- `LARK_WAL_RETENTION_DAYS` (default 7): how long to keep a WAL file after its last write, once it has been compacted into the blob. `off` keeps every file. WAL files used to stay on disk for good.
+
+### Fixed
+
+- `query.equalTo` in rules works with Firebase SDKs, which send it as a start and an end with the same value. Rules like `query.equalTo === auth.uid` denied them.
+- Listeners ordered by a child called `key` or `value` no longer get mixed up with ones ordered by key or value on the same path.
+
 ## [0.6.0] — 2026-12-31
 
 Many of these fixes came out of a security audit by @aharbick. Thank you!
