@@ -113,7 +113,7 @@ impl Database {
     /// Returns false, after a warning, when the request has to be denied
     /// instead: a load fails, or the request would pass the database's
     /// `max_rules_loads` cap.
-    async fn load_for_rules(
+    pub(super) async fn load_for_rules(
         &mut self,
         op: &'static str,
         path: &str,

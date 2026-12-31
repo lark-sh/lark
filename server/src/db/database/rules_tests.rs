@@ -360,3 +360,384 @@ fn a_negative_query_limit_is_refused() {
         }
     })
 }
+
+// =============================================================================
+// Requests with several writes are checked against what they leave together
+// =============================================================================
+
+/// The ways to send several writes in one request: a transaction of sets and
+/// deletes (which is how a multi-path update from a Firebase SDK arrives), a
+/// transaction with one update, and an update at the root.
+fn multi_path(writes: &Value) -> [(&'static str, Value); 3] {
+    let writes = writes.as_object().unwrap();
+    let ops: Vec<Value> = writes
+        .iter()
+        .map(|(path, value)| match value {
+            Value::Null => json!({"o": "d", "p": format!("/{path}")}),
+            value => json!({"o": "s", "p": format!("/{path}"), "v": value}),
+        })
+        .collect();
+    [
+        ("sets", json!({"o": "tx", "ops": ops})),
+        (
+            "transaction update",
+            json!({"o": "tx", "ops": [{"o": "u", "p": "/", "v": writes}]}),
+        ),
+        ("update", json!({"o": "u", "p": "/", "v": writes})),
+    ]
+}
+
+/// Sends `writes` in each of those ways, to a database in memory and to one on
+/// a blob, and expects `answer` every time. An update in a transaction needs
+/// write access at its own path, so it is left out if the root doesn't give it.
+async fn check_multi_path(rules: &Value, data: &Value, writes: Value, answer: &str) {
+    for (name, msg) in multi_path(&writes) {
+        if name == "transaction update" && rules.get(".write").is_none() {
+            continue;
+        }
+        for on_blob in [false, true] {
+            let mut f = if on_blob {
+                Fixture::on_blob(rules.clone(), data.clone()).await
+            } else {
+                Fixture::new(rules.clone(), data.clone())
+            };
+            assert_eq!(
+                f.send(msg.clone()).await,
+                answer,
+                "{name}, blob {on_blob}: {writes} over {data}"
+            );
+        }
+    }
+}
+
+#[test]
+fn writes_that_break_a_rule_together_are_denied() {
+    block_on(async {
+        // Access is granted at the root, and below it: the update handler then
+        // checks its keys one at a time.
+        let sum = "newData.child('a').val() + newData.child('b').val() <= 100";
+        for rules in [
+            json!({".write": true, "g": {".validate": sum}}),
+            json!({"g": {".validate": sum, "$k": {".write": true}}}),
+            json!({"g": {"$k": {".write":
+                "newData.parent().child('a').val() + newData.parent().child('b').val() <= 100"
+            }}}),
+        ] {
+            let data = json!({"g": {"a": 40, "b": 40}});
+            check_multi_path(&rules, &data, json!({"g/a": 60, "g/b": 60}), DENIED).await;
+            check_multi_path(&rules, &data, json!({"g/a": 70, "g/b": 30}), OK).await;
+            check_multi_path(&rules, &data, json!({"g/a": 60}), OK).await;
+        }
+    })
+}
+
+#[test]
+fn writes_that_are_only_valid_together_pass() {
+    block_on(async {
+        let rules = json!({
+            ".write": true,
+            "posts": {"$id": {
+                ".validate": "newData.parent().parent().child('index').child($id).val() === true"
+            }},
+            "index": {"$id": {
+                ".validate": "newData.parent().parent().child('posts').child($id).exists()"
+            }}
+        });
+        let data = json!({"posts": {"p0": "t"}, "index": {"p0": true}});
+        let both = json!({"posts/p1": "t", "index/p1": true});
+        check_multi_path(&rules, &data, both, OK).await;
+        check_multi_path(&rules, &data, json!({"posts/p1": "t"}), DENIED).await;
+        check_multi_path(&rules, &data, json!({"index/p1": true}), DENIED).await;
+        // Each is there, for the other id.
+        let crossed = json!({"posts/p1": "t", "index/p2": true});
+        check_multi_path(&rules, &data, crossed, DENIED).await;
+        // Taking both away together, and an index entry from a post that stays.
+        check_multi_path(
+            &rules,
+            &data,
+            json!({"posts/p0": null, "index/p0": null}),
+            OK,
+        )
+        .await;
+        let half = json!({"posts/p0": "new", "index/p0": null});
+        check_multi_path(&rules, &data, half, DENIED).await;
+    })
+}
+
+#[test]
+fn a_nested_validate_sees_its_siblings() {
+    block_on(async {
+        // Below the path that is written, where the rules are found by walking
+        // the written value.
+        let rules = json!({"room": {
+            ".write": true,
+            "$id": {
+                "min": {".validate": "newData.val() <= newData.parent().child('max').val()"},
+                "max": {".validate": "newData.val() >= newData.parent().child('min').val()"},
+                "info": {"note": {
+                    ".validate": "newData.parent().parent().child('max').val() < 100"
+                }}
+            }
+        }});
+        let data = json!({"room": {"r": {"min": 1, "max": 5}}});
+        for (writes, answer) in [
+            (json!({"min": 10, "max": 20}), OK),
+            (json!({"min": 20, "max": 10}), DENIED),
+            (json!({"min": 10}), DENIED),
+            (json!({"max": 200, "info": {"note": "x"}}), DENIED),
+            (json!({"max": 50, "info": {"note": "x"}}), OK),
+            // `max` stays as it is stored.
+            (json!({"info": {"note": "x"}}), OK),
+        ] {
+            let mut f = Fixture::new(rules.clone(), data.clone());
+            let msg = json!({"o": "u", "p": "/room/r", "v": writes});
+            assert_eq!(f.send(msg).await, answer, "update of {writes}");
+            let keyed: serde_json::Map<String, Value> = writes
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (format!("room/r/{k}"), v.clone()))
+                .collect();
+            check_multi_path(&rules, &data, Value::Object(keyed), answer).await;
+        }
+        // A set replaces the room, so a value it leaves out is gone.
+        let mut f = Fixture::new(rules, data);
+        let set = |value: Value| json!({"o": "s", "p": "/room/r", "v": value});
+        assert_eq!(f.send(set(json!({"min": 10, "max": 20}))).await, OK);
+        assert_eq!(f.send(set(json!({"min": 10}))).await, DENIED);
+        assert_eq!(
+            f.send(set(json!({"max": 200, "info": {"note": "x"}})))
+                .await,
+            DENIED
+        );
+    })
+}
+
+#[test]
+fn overlapping_operations_are_checked_and_applied_as_their_result() {
+    block_on(async {
+        let rules = json!({
+            ".read": true,
+            "n": {".write": true, ".validate": "newData.isNumber()"},
+            "item": {
+                ".write": true,
+                ".validate": "newData.hasChildren(['name'])",
+                "name": {".validate": "newData.isString()"}
+            }
+        });
+        let data = json!({"n": 1, "item": {"name": "old", "extra": 1}});
+        let set = |path: &str, value: Value| json!({"o": "s", "p": path, "v": value});
+        let delete = |path: &str| json!({"o": "d", "p": path});
+        for (ops, expected) in [
+            // The last write to a path decides.
+            (
+                vec![set("/n", json!("bad")), set("/n", json!(2))],
+                Some(json!({"n": 2})),
+            ),
+            (vec![set("/n", json!(2)), set("/n", json!("bad"))], None),
+            // Delete and write again, in either order.
+            (
+                vec![delete("/item"), set("/item/name", json!("new"))],
+                Some(json!({"item": {"name": "new"}})),
+            ),
+            (vec![delete("/item"), set("/item/extra", json!(2))], None),
+            (
+                vec![set("/item/name", json!("new")), delete("/item")],
+                Some(json!({"item": null})),
+            ),
+            // A write inside an earlier one, by a set and by an update.
+            (
+                vec![
+                    set("/item", json!({"name": "new"})),
+                    set("/item/name", json!(5)),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    set("/item", json!({"name": 5, "extra": 3})),
+                    json!({"o": "u", "p": "/item", "v": {"name": "new", "extra": null}}),
+                ],
+                Some(json!({"item": {"name": "new"}})),
+            ),
+        ] {
+            for mut f in [
+                Fixture::new(rules.clone(), data.clone()),
+                Fixture::on_blob(rules.clone(), data.clone()).await,
+            ] {
+                assert_eq!(f.send(json!({"o": "sb", "p": "/"})).await, OK);
+                let answer = f.tx(json!(ops)).await;
+                let mut stored = data.clone();
+                let Some(expected) = &expected else {
+                    assert_eq!(answer, DENIED, "{ops:?}");
+                    assert_eq!(f.stored("/"), stored, "{ops:?}");
+                    continue;
+                };
+                assert_eq!(answer, OK, "{ops:?}");
+                for (key, value) in expected.as_object().unwrap() {
+                    match value {
+                        Value::Null => stored.as_object_mut().unwrap().remove(key),
+                        value => stored
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(key.clone(), value.clone()),
+                    };
+                }
+                assert_eq!(f.stored("/"), stored, "{ops:?}");
+                // Values that were replaced on the way were never sent.
+                let sent = f.sent.lock().unwrap();
+                let frames: Vec<_> = sent.iter().map(|m| String::from_utf8_lossy(m)).collect();
+                assert!(
+                    !frames.iter().any(|m| m.contains("bad") || m.contains(":5")),
+                    "{ops:?} sent {frames:?}"
+                );
+            }
+        }
+    })
+}
+
+#[test]
+fn overlapping_operations_send_arrays_as_arrays() {
+    block_on(async {
+        let mut f = Fixture::new(json!({".read": true, ".write": true}), json!({"x": 1}));
+        assert_eq!(f.send(json!({"o": "sb", "p": "/list"})).await, OK);
+        let set = |path: &str, value: Value| json!({"o": "s", "p": path, "v": value});
+        let ops = json!([set("/list", json!(["a", "b"])), set("/list/1", json!("c"))]);
+        assert_eq!(f.tx(ops).await, OK);
+        let sent = f.sent.lock().unwrap();
+        let event: Value = serde_json::from_slice(&sent[0]).unwrap();
+        assert_eq!(event["v"], json!(["a", "c"]), "{event}");
+    })
+}
+
+#[test]
+fn deleting_the_last_children_deletes_their_parents() {
+    block_on(async {
+        // An item can't be deleted, and has a name while it exists.
+        let kept = json!({"items": {"$id": {"$k": {".write": "newData.parent().exists()"}}}});
+        let named = json!({
+            ".write": true,
+            "items": {"$id": {".validate": "newData.hasChildren(['name'])"}}
+        });
+        let data = json!({"items": {"a": {"name": "x", "deep": {"n": 1}}, "b": {"name": "y"}}});
+
+        for gone in [
+            json!({"items/a/name": null, "items/a/deep": null}),
+            json!({"items/b/name": null}),
+        ] {
+            check_multi_path(&kept, &data, gone.clone(), DENIED).await;
+            check_multi_path(&named, &data, gone, OK).await;
+        }
+        let deep = json!({"items/a/name": null, "items/a/deep/n": null});
+        check_multi_path(&named, &data, deep, OK).await;
+        for (writes, named_answer) in [
+            (json!({"items/a/deep": null}), OK),
+            (json!({"items/a/name": null}), DENIED),
+            (
+                json!({"items/a/name": null, "items/a/deep/other": null}),
+                DENIED,
+            ),
+            (json!({"items/b/name": null, "items/b/other": 1}), DENIED),
+        ] {
+            check_multi_path(&named, &data, writes.clone(), named_answer).await;
+            if !writes.to_string().contains("deep/other") {
+                check_multi_path(&kept, &data, writes, OK).await;
+            }
+        }
+    })
+}
+
+#[test]
+fn many_unloaded_items_are_emptied_by_one_request() {
+    block_on(async {
+        // Whether /items is left depends on every item, and none is loaded.
+        let rules = json!({".write": true, "items": {".validate": "newData.hasChild('kept')"}});
+        let items: serde_json::Map<String, Value> = (0..200)
+            .map(|i| (format!("i{i}"), json!({"deep": {"n": i}})))
+            .collect();
+        let writes: serde_json::Map<String, Value> = (0..200)
+            .map(|i| (format!("items/i{i}/deep/n"), Value::Null))
+            .collect();
+        let data = json!({"items": items, "other": 1});
+        check_multi_path(&rules, &data, Value::Object(writes.clone()), OK).await;
+        let mut some = writes;
+        some.remove("items/i7/deep/n");
+        check_multi_path(&rules, &data, Value::Object(some), DENIED).await;
+    })
+}
+
+#[test]
+fn rules_see_the_server_values_a_transaction_stores() {
+    block_on(async {
+        let rules = json!({
+            ".write": true,
+            "count": {".validate": "newData.isNumber() && newData.val() <= 10"},
+            "at": {".validate": "newData.isNumber()"},
+            "object": {".validate": "newData.hasChildren()"}
+        });
+        let data = json!({"count": 5, "keep": 1});
+        let add = |n: i32| json!({"o": "s", "p": "/count", "v": {".sv": {"increment": n}}});
+        let time = json!({".sv": "timestamp"});
+        for mut f in [
+            Fixture::new(rules.clone(), data.clone()),
+            Fixture::on_blob(rules.clone(), data).await,
+        ] {
+            assert_eq!(f.tx(json!([add(6)])).await, DENIED);
+            assert_eq!(f.tx(json!([add(3), add(3)])).await, DENIED);
+            assert_eq!(
+                f.tx(json!([{"o": "s", "p": "/object", "v": time}])).await,
+                DENIED
+            );
+            let ops = json!([add(1), add(2), {"o": "s", "p": "/at", "v": time}]);
+            assert_eq!(f.tx(ops).await, OK);
+            assert_eq!(f.stored("/count"), json!(8));
+            assert!(f.stored("/at").is_number());
+            let set_then_add = json!([{"o": "s", "p": "/count", "v": 1}, add(4)]);
+            assert_eq!(f.tx(set_then_add).await, OK);
+            assert_eq!(f.stored("/count"), json!(5));
+        }
+    })
+}
+
+#[test]
+fn a_transaction_loads_the_values_it_increments() {
+    block_on(async {
+        let counts = |n: usize, value: &dyn Fn(usize) -> Value| -> Value {
+            let map = (0..n).map(|i| (format!("c{i}"), value(i)));
+            Value::Object(map.collect())
+        };
+        let increments = |n: usize| {
+            let add = counts(n, &|_| json!({"deep": {".sv": {"increment": 1}}}));
+            json!([{"o": "u", "p": "/counts", "v": add}])
+        };
+        let rules = json!({".write": true});
+        let data = json!({"counts": counts(1001, &|i| json!({"deep": i}))});
+
+        let mut f = Fixture::on_blob(rules.clone(), data.clone()).await;
+        assert_eq!(f.tx(increments(20)).await, OK);
+        assert_eq!(f.stored("/counts/c7/deep"), json!(8));
+
+        // As many as a transaction may have operations, and no more.
+        let mut f = Fixture::on_blob(rules, data).await;
+        assert_eq!(f.tx(increments(1001)).await, "payload_too_large");
+        assert_eq!(f.tx(increments(1000)).await, OK);
+    })
+}
+
+#[test]
+fn a_path_outside_the_rules_isnt_checked_by_its_ancestors_children() {
+    block_on(async {
+        let rules = json!({"a": {".write": true, "c": {".validate": "newData.isNumber()"}}});
+        let mut f = Fixture::new(rules, Value::Null);
+        assert_eq!(
+            f.send(json!({"o": "s", "p": "/a/x", "v": {"c": "text"}}))
+                .await,
+            OK
+        );
+        assert_eq!(
+            f.send(json!({"o": "s", "p": "/a", "v": {"c": "text"}}))
+                .await,
+            DENIED
+        );
+    })
+}

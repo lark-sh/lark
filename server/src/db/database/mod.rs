@@ -52,9 +52,11 @@ use crate::db::query::QueryParams;
 use crate::db::subscription::{MutationEvent, SubscribeError, ViewManager};
 use crate::db::value::ArcValueSortExt;
 use crate::db::{ArcValue, Path, Tree, is_below};
-use crate::protocol::{ClientMessage, MAX_VOLATILE_WRITE_SIZE, ServerMessage, error, op};
+use crate::protocol::{
+    ClientMessage, MAX_VOLATILE_WRITE_SIZE, ServerMessage, TransactionOp, error, op,
+};
 use crate::rules::{
-    AuthInfo as RulesAuthInfo, Evaluator, NewData, RuleSet, RulesContext, TreeGetter,
+    AuthInfo as RulesAuthInfo, Evaluator, NewData, RuleSet, RulesContext, TreeGetter, WriteSet,
 };
 use crate::storage::{WalEntry, WalOp, WalReader, WalWriter, read_file_async};
 
@@ -104,6 +106,15 @@ impl TreeGetter for TreeAccessor {
             .and_then(|n| n.get(child_name))
             .map(|c| c.exists())
             .unwrap_or(false)
+    }
+
+    fn outlives_deleting(
+        &self,
+        path: &str,
+        deleted: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, crate::rules::NeedsPromotion> {
+        let tree = self.tree.read().unwrap();
+        tree.outlives_deleting(path, deleted)
     }
 
     fn node_is_loaded(&self, path: &str) -> bool {
@@ -1163,13 +1174,56 @@ fn process_server_values(
     base_path: &str,
     tree: &Arc<RwLock<Tree>>,
 ) -> Result<(Value, bool), String> {
-    process_server_values_recursive(value, base_path, tree)
+    process_server_values_recursive(value, base_path, &|path| {
+        tree.read().unwrap().get_value(&Path::parse(path))
+    })
+}
+
+/// The same for one write of several, where an increment adds to what the
+/// earlier ones (`writes`) leave at its path.
+fn process_server_values_after(
+    value: Value,
+    base_path: &str,
+    writes: &WriteSet,
+    tree: &Arc<RwLock<Tree>>,
+) -> Result<Value, String> {
+    let current = |path: &str| match writes.get(path) {
+        Some(written) => Some(written.clone()),
+        None => tree.read().unwrap().get_value(&Path::parse(path)),
+    };
+    process_server_values_recursive(value, base_path, &current).map(|(value, _)| value)
+}
+
+/// Adds the paths at or below `path` that `value` increments to `paths`.
+fn increment_paths(value: &Value, path: &str, paths: &mut Vec<String>) {
+    let mut add = |key: &str, child: &Value| {
+        increment_paths(
+            child,
+            &format!("{}/{}", path.trim_end_matches('/'), key),
+            paths,
+        )
+    };
+    match value {
+        Value::Object(map) => match map.get(".sv") {
+            Some(sv) if map.len() == 1 => {
+                if sv.get("increment").is_some() {
+                    paths.push(path.to_string());
+                }
+            }
+            _ => map.iter().for_each(|(key, child)| add(key, child)),
+        },
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .for_each(|(i, child)| add(&i.to_string(), child)),
+        _ => {}
+    }
 }
 
 fn process_server_values_recursive(
     value: Value,
     current_path: &str,
-    tree: &Arc<RwLock<Tree>>,
+    current: &dyn Fn(&str) -> Option<Value>,
 ) -> Result<(Value, bool), String> {
     match value {
         Value::Object(map) => {
@@ -1177,7 +1231,7 @@ fn process_server_values_recursive(
             if map.len() == 1
                 && let Some(sv) = map.get(".sv")
             {
-                let resolved = resolve_server_value(sv, current_path, tree)?;
+                let resolved = resolve_server_value(sv, current_path, current)?;
                 return Ok((resolved, true));
             }
 
@@ -1187,7 +1241,7 @@ fn process_server_values_recursive(
             for (key, child) in map {
                 let child_path = format!("{}/{}", current_path.trim_end_matches('/'), key);
                 let (processed, modified) =
-                    process_server_values_recursive(child, &child_path, tree)?;
+                    process_server_values_recursive(child, &child_path, current)?;
                 if modified {
                     any_modified = true;
                 }
@@ -1202,7 +1256,7 @@ fn process_server_values_recursive(
             for (i, elem) in arr.into_iter().enumerate() {
                 let child_path = format!("{}/{}", current_path, i);
                 let (processed, modified) =
-                    process_server_values_recursive(elem, &child_path, tree)?;
+                    process_server_values_recursive(elem, &child_path, current)?;
                 if modified {
                     any_modified = true;
                 }
@@ -1218,7 +1272,11 @@ fn process_server_values_recursive(
 }
 
 /// Resolve a server value placeholder.
-fn resolve_server_value(sv: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Result<Value, String> {
+fn resolve_server_value(
+    sv: &Value,
+    path: &str,
+    current: &dyn Fn(&str) -> Option<Value>,
+) -> Result<Value, String> {
     match sv {
         Value::String(s) if s == "timestamp" => {
             // Return current timestamp in milliseconds
@@ -1234,7 +1292,7 @@ fn resolve_server_value(sv: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Res
             if map.len() == 1
                 && let Some(delta) = map.get("increment")
             {
-                return resolve_increment(delta, path, tree);
+                return resolve_increment(delta, current(path));
             }
             Err(format!("unknown server value object: {:?}", map))
         }
@@ -1281,10 +1339,9 @@ fn validate_value_priority(value: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve increment server value.
-/// Reads current value and adds delta to it.
-/// If current value is null or not a number, treats it as 0.
-fn resolve_increment(delta: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Result<Value, String> {
+/// Resolve increment server value: `current`, the value at its path, plus delta.
+/// If the current value is null or not a number, treats it as 0.
+fn resolve_increment(delta: &Value, current: Option<Value>) -> Result<Value, String> {
     // Convert delta to f64
     let delta_float = match delta {
         Value::Number(n) => n
@@ -1293,21 +1350,7 @@ fn resolve_increment(delta: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Res
         _ => return Err(format!("increment delta must be a number, got {:?}", delta)),
     };
 
-    // Get current value at path
-    let current_float = {
-        let tree_guard = tree.read().unwrap();
-        let parsed_path = Path::parse(path);
-        match tree_guard.get(&parsed_path) {
-            Some(node) => {
-                let val = node.to_value();
-                match val {
-                    Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                    _ => 0.0, // Non-numeric values treated as 0
-                }
-            }
-            None => 0.0, // Null/non-existent treated as 0
-        }
-    };
+    let current_float = current.and_then(|v| v.as_f64()).unwrap_or(0.0);
 
     // Return the sum
     let result = current_float + delta_float;

@@ -178,21 +178,156 @@ impl Database {
             }
         }
 
-        // First, check permissions for all write operations
+        // Validate .value/.priority patterns for all set/update operations
+        for op in operations {
+            match op.op.as_str() {
+                "s" => {
+                    if let Some(ref value) = op.value
+                        && let Err(e) = validate_value_priority(value, &op.path)
+                    {
+                        return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
+                    }
+                }
+                "u" => {
+                    if let Some(Value::Object(map)) = &op.value {
+                        for (key, val) in map {
+                            let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
+                            if let Err(e) = validate_value_priority(val, &child_path) {
+                                return Some(ServerMessage::nack(
+                                    request_id,
+                                    error::INVALID_DATA,
+                                    &e,
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Increments add to the stored value, so it has to be in memory. This is
+        // ahead of the permission check, which needs the sums, so the number of
+        // loads is capped like the number of operations.
+        if self.is_blob_backed() {
+            let mut increments = Vec::new();
+            for op in operations.iter().filter(|op| op.op != "c") {
+                if let Some(value) = &op.value {
+                    increment_paths(value, &op.path, &mut increments);
+                }
+            }
+            {
+                let tree = self.tree.read().unwrap();
+                increments.retain(|path| !tree.node_is_loaded(path));
+            }
+            if increments.len() > max_ops {
+                warn!(
+                    "NACK {}: transaction increments {} values that aren't loaded, exceeds cap {}",
+                    self.id,
+                    increments.len(),
+                    max_ops
+                );
+                self.record_nacked_write(client_id, request_id);
+                return Some(ServerMessage::nack(
+                    request_id,
+                    error::PAYLOAD_TOO_LARGE,
+                    &format!(
+                        "transaction exceeds {} increments of unloaded data",
+                        max_ops
+                    ),
+                ));
+            }
+            if !self
+                .load_for_rules("increment", "transaction", increments, &mut 0)
+                .await
+            {
+                return Some(ServerMessage::nack(
+                    request_id,
+                    error::UNAVAILABLE,
+                    "Failed to load data for increment",
+                ));
+            }
+        }
+
+        // Resolve server values and merge the operations, in order, into what
+        // they leave together. The rules check that, for every operation.
+        let mut writes = WriteSet::default();
+        let mut overlap = false;
+        let mut resolved = Vec::with_capacity(operations.len());
+        for op in operations {
+            let mut op = op.clone();
+            let result = match (op.op.as_str(), op.value.take()) {
+                // A JSON null arrives as no value, and means delete.
+                ("s", value) => {
+                    let value = value.unwrap_or(Value::Null);
+                    process_server_values_after(value, &op.path, &writes, &self.tree).map(|value| {
+                        overlap |= writes.set(&op.path, value.clone());
+                        Some(value)
+                    })
+                }
+                ("u", Some(Value::Object(map))) => {
+                    let mut updates = serde_json::Map::new();
+                    let mut failed = None;
+                    for (key, value) in map {
+                        let path = format!("{}/{}", op.path.trim_end_matches('/'), key);
+                        match process_server_values_after(value, &path, &writes, &self.tree) {
+                            Ok(value) => {
+                                overlap |= writes.set(&path, value.clone());
+                                updates.insert(key, value);
+                            }
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    failed.map_or(Ok(Some(Value::Object(updates))), Err)
+                }
+                ("d", _) => {
+                    overlap |= writes.set(&op.path, Value::Null);
+                    Ok(None)
+                }
+                (_, value) => Ok(value),
+            };
+            match result {
+                Ok(value) => op.value = value,
+                Err(e) => {
+                    return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
+                }
+            }
+            resolved.push(op);
+        }
+
+        // Operations that overlap are applied merged. Otherwise a value that a
+        // later operation replaces, and that no rule has checked, would be
+        // logged and sent to subscribers on the way. The merged values have
+        // integer-keyed objects for arrays; ArcValue gives them the shape a read
+        // returns.
+        if overlap {
+            resolved = writes
+                .merged()
+                .into_iter()
+                .map(|(path, value)| TransactionOp {
+                    op: if value.is_null() { "d" } else { "s" }.to_string(),
+                    path,
+                    value: (!value.is_null())
+                        .then(|| ArcValue::from_value(value.clone()).to_value()),
+                    hash: None,
+                })
+                .collect();
+        }
+        let new_data = NewData::from_writes(writes);
+
+        // Check permissions for all write operations
         for op in operations {
             if op.op == "c" {
                 continue; // Conditions don't need write permission
             }
 
-            // Check write permission. Build the appropriate `NewData` for
-            // each op type — SET-style for "s" with a value, UPDATE-style
-            // for "u", and None for "d" (delete).
-            let new_data = match (op.op.as_str(), op.value.clone()) {
-                ("s", Some(v)) => Some(NewData::from_set(op.path.clone(), v)),
-                ("u", Some(Value::Object(map))) => Some(NewData::from_update(op.path.clone(), map)),
-                _ => None,
-            };
-            if !self.can_write(client_id, &op.path, new_data).await {
+            if !self
+                .can_write(client_id, &op.path, Some(new_data.clone()))
+                .await
+            {
                 let auth_summary = self.get_auth_summary(client_id);
                 debug!(
                     "NACK {}: TRANSACTION permission denied at {} for client {} | auth: {}",
@@ -303,34 +438,6 @@ impl Database {
             }
         }
 
-        // Validate .value/.priority patterns for all set/update operations
-        for op in operations {
-            match op.op.as_str() {
-                "s" => {
-                    if let Some(ref value) = op.value
-                        && let Err(e) = validate_value_priority(value, &op.path)
-                    {
-                        return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
-                    }
-                }
-                "u" => {
-                    if let Some(Value::Object(map)) = &op.value {
-                        for (key, val) in map {
-                            let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
-                            if let Err(e) = validate_value_priority(val, &child_path) {
-                                return Some(ServerMessage::nack(
-                                    request_id,
-                                    error::INVALID_DATA,
-                                    &e,
-                                ));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
         // Collect changes for subscriber notifications
         #[allow(clippy::type_complexity)] // (path, key, value, fields) change tuples
         let mut changes: Vec<(
@@ -352,18 +459,11 @@ impl Database {
         // helpers (remove_sentinel_paths_below, track_sentinels_after_write) between writes.
         let mut wal_entries: Vec<(String, String, Option<Value>)> = Vec::new();
         let blob_backed = self.is_blob_backed();
-        for op in operations {
+        for op in resolved {
             let path = Path::parse(&op.path);
             match op.op.as_str() {
                 "s" => {
-                    // A JSON null arrives as no value, and means delete.
-                    let value = op.value.clone().unwrap_or(Value::Null);
-                    let processed = match process_server_values(value, &op.path, &self.tree) {
-                        Ok((v, _)) => v,
-                        Err(e) => {
-                            return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
-                        }
-                    };
+                    let processed = op.value.unwrap_or(Value::Null);
                     // For blob-backed DBs, use set_lazy so intermediate nodes
                     // are Sentinels (not empty Objects). Empty Object intermediates
                     // would lie about being "fully loaded" and cause subsequent
@@ -386,23 +486,7 @@ impl Database {
                     }
                 }
                 "u" => {
-                    if let Some(Value::Object(map)) = &op.value {
-                        let mut processed_map = serde_json::Map::new();
-                        for (key, val) in map {
-                            let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
-                            let processed =
-                                match process_server_values(val.clone(), &child_path, &self.tree) {
-                                    Ok((v, _)) => v,
-                                    Err(e) => {
-                                        return Some(ServerMessage::nack(
-                                            request_id,
-                                            error::INVALID_DATA,
-                                            &e,
-                                        ));
-                                    }
-                                };
-                            processed_map.insert(key.clone(), processed);
-                        }
+                    if let Some(Value::Object(processed_map)) = op.value {
                         // For blob-backed DBs, use update_lazy so the merge writes
                         // through Sentinel intermediates instead of clobbering them
                         // into Objects. Subsequent reads will promote on demand.

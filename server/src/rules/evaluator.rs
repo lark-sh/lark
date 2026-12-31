@@ -38,7 +38,7 @@
 //! - Reduces allocation from ~200MB/write (eager) to ~1KB/write (lazy) for large databases
 
 use super::expr::{EvalContext, EvalError, eval_bool};
-use super::parser::{CompiledExpr, RuleSet, parse_path};
+use super::parser::{CompiledExpr, RuleNode, RuleSet, parse_path};
 use super::snapshot::{
     AuthInfo, EmptyTree, LazySnapshot, NeedsPromotion, NeedsPromotions, NewData, TreeGetter,
 };
@@ -171,15 +171,28 @@ impl Evaluator {
             None => return Ok(true), // No rules = allow all
         };
 
-        let segments: Vec<&str> = parse_path(&ctx.path);
-        let (nodes, captures) = rules.find_rules_on_path(&segments);
-
         // A delete arrives with no `new_data`; it is a write of null, so
         // `newData` at the deleted path is an empty snapshot.
         let new_data = ctx
             .new_data
             .clone()
             .unwrap_or_else(|| NewData::from_set(ctx.path.clone(), JsonValue::Null));
+
+        self.check_write(ctx, rules, &new_data)
+            .map_err(|mut needs| {
+                needs.paths.extend(new_data.take_also_needed());
+                needs
+            })
+    }
+
+    fn check_write(
+        &self,
+        ctx: &RulesContext,
+        rules: &RuleSet,
+        new_data: &NewData,
+    ) -> Result<bool, NeedsPromotions> {
+        let segments: Vec<&str> = parse_path(&ctx.path);
+        let (nodes, captures) = rules.find_rules_on_path(&segments);
 
         // Check .write rules (cascading - any true grants access)
         // Each rule at level N is evaluated with data/newData at level N
@@ -255,7 +268,7 @@ impl Evaluator {
                     format!("/{}", ancestor_segments.join("/"))
                 };
 
-                if !self.new_data_exists(&new_data, ctx, &ancestor_path)? {
+                if !self.new_data_exists(new_data, ctx, &ancestor_path)? {
                     continue;
                 }
 
@@ -285,45 +298,28 @@ impl Evaluator {
         }
 
         // Also validate all children being written — but only if there are
-        // .validate rules somewhere below the deepest matched rule node.
-        let has_validate_below = nodes.last().is_some_and(|n| n.has_validate_below);
-        if has_validate_below {
-            let write_ctx = RulesContext {
-                auth: ctx.auth.clone(),
-                root_tree: ctx.root_tree.clone(),
-                // Built from the segments, so the paths of the children built
-                // from it are the ones storage uses, however the client wrote
-                // the path.
-                path: rule_path(&segments),
-                new_data: Some(new_data.clone()),
-                is_volatile: ctx.is_volatile,
-                database_id: ctx.database_id.clone(),
-                project_id: ctx.project_id.clone(),
-                query: ctx.query.clone(),
-            };
-            if !self.validate_children(&write_ctx, &new_data, &segments, &captures)? {
-                return Ok(false);
-            }
+        // .validate rules somewhere below the rule node of this path. Without a
+        // node of its own the path is outside the rules, and so is all below it.
+        let node = nodes.last().filter(|_| nodes.len() == segments.len() + 1);
+        if let Some(node) = node
+            && node.has_validate_below
+        {
+            // Built from the segments, so the paths of the children built from
+            // it are the ones storage uses, however the client wrote the path.
+            let path = rule_path(&segments);
+            return self.validate_children(ctx, new_data, node, &path, &captures);
         }
 
         Ok(true)
     }
 
-    /// Recursively validates the children at `ctx.path` that are actually
-    /// being written. Unlike the previous merged-Object iteration, this
-    /// matches intended semantics: `.validate` fires only on writes, not
-    /// on tree-existing siblings that the UPDATE doesn't touch.
+    /// Recursively validates the children of `path` that are being written, so
+    /// `.validate` runs on writes and not on data that is only in the tree.
     ///
-    /// Children are sourced from `NewData::writes_at(ctx.path)`. Each
-    /// child is recursed-into as a SET-style `NewData` containing the
-    /// partial value contributed by the writes — that handles the
-    /// multi-path UPDATE case (e.g. `{"a/b": v1, "a/c": v2}` produces a
-    /// single `("a", {b: v1, c: v2})` entry whose recursion validates
-    /// `b` and `c` as nested writes).
-    ///
-    /// `full_new_data` is the whole write; it decides whether a child's
-    /// newData is null (deleted), in which case the child and everything
-    /// beneath it skip `.validate`.
+    /// Every rule gets the whole of `new_data`: `newData` at a child is what all
+    /// the writes leave there, merged with the tree, and `newData.parent()`
+    /// reaches what they leave elsewhere. A child whose newData is null
+    /// (deleted) skips `.validate`, and so does everything beneath it.
     ///
     /// A child whose rule needs unloaded data doesn't stop the walk: its
     /// path is recorded and the remaining children are still checked, so one
@@ -332,98 +328,67 @@ impl Evaluator {
     fn validate_children(
         &self,
         ctx: &RulesContext,
-        full_new_data: &NewData,
-        path_segments: &[&str],
+        new_data: &NewData,
+        node: &RuleNode,
+        path: &str,
         captures: &HashMap<String, String>,
     ) -> Result<bool, NeedsPromotions> {
-        let new_data = match &ctx.new_data {
-            Some(nd) => nd,
-            None => return Ok(true),
-        };
-
-        let rules = match &self.rules {
-            Some(r) => r,
-            None => return Ok(true),
-        };
-
-        let (node, _) = rules.get_node(path_segments);
-        let node = match node {
-            Some(n) => n,
-            None => return Ok(true),
-        };
-
         let mut needs = NeedsPromotions::default();
-        let writes = new_data.writes_at(&ctx.path);
-        for (key, child_value) in writes {
-            let child_path = format!("{}/{}", ctx.path, key);
-            let mut child_segments: Vec<&str> = path_segments.to_vec();
-            child_segments.push(key.as_str());
-
+        for key in new_data.written_children(path) {
             // Find the rule node for this child
-            let (child_node, child_captures) = if let Some(child) = node.children.get(&key) {
-                (Some(child), captures.clone())
-            } else if let Some(ref wildcard) = node.wildcard {
-                let mut new_captures = captures.clone();
-                if let Some(ref name) = node.wildcard_name {
-                    new_captures.insert(name.clone(), key.clone());
+            let mut wildcard_captures = None;
+            let child_node = if let Some(child) = node.children.get(key) {
+                child
+            } else if let Some(wildcard) = &node.wildcard {
+                if let Some(name) = &node.wildcard_name {
+                    let mut captures = captures.clone();
+                    captures.insert(name.clone(), key.to_string());
+                    wildcard_captures = Some(captures);
                 }
-                (Some(wildcard.as_ref()), new_captures)
+                wildcard
             } else {
-                (None, captures.clone())
+                continue;
             };
+            if child_node.validate.is_none() && !child_node.has_validate_below {
+                continue;
+            }
+            let captures = wildcard_captures.as_ref().unwrap_or(captures);
+            let child_path = format!("{path}/{key}");
 
-            if let Some(child_rule_node) = child_node {
-                match self.new_data_exists(full_new_data, ctx, &child_path) {
+            match self.new_data_exists(new_data, ctx, &child_path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(n) => {
+                    needs.paths.push(n.path);
+                    continue;
+                }
+            }
+
+            if let Some(validate_expr) = &child_node.validate {
+                let child_ctx = RulesContext {
+                    auth: ctx.auth.clone(),
+                    root_tree: ctx.root_tree.clone(),
+                    path: child_path.clone(),
+                    new_data: Some(new_data.clone()),
+                    is_volatile: ctx.is_volatile,
+                    database_id: ctx.database_id.clone(),
+                    project_id: ctx.project_id.clone(),
+                    query: ctx.query.clone(),
+                };
+
+                match self.eval_expr(validate_expr, &child_ctx, captures) {
                     Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(n) => {
-                        needs.paths.push(n.path);
-                        continue;
-                    }
+                    Ok(false) => return Ok(false),
+                    Err(n) => needs.paths.push(n.path),
                 }
+            }
 
-                if let Some(ref validate_expr) = child_rule_node.validate {
-                    let child_ctx = RulesContext {
-                        auth: ctx.auth.clone(),
-                        root_tree: ctx.root_tree.clone(),
-                        path: child_path.clone(),
-                        new_data: Some(NewData::from_set(child_path.clone(), child_value.clone())),
-                        is_volatile: ctx.is_volatile,
-                        database_id: ctx.database_id.clone(),
-                        project_id: ctx.project_id.clone(),
-                        query: ctx.query.clone(),
-                    };
-
-                    match self.eval_expr(validate_expr, &child_ctx, &child_captures) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(false),
-                        Err(n) => needs.paths.push(n.path),
-                    }
-                }
-
-                // Recurse into children only if there are .validate rules deeper
-                if child_rule_node.has_validate_below {
-                    let child_ctx = RulesContext {
-                        auth: ctx.auth.clone(),
-                        root_tree: ctx.root_tree.clone(),
-                        path: child_path.clone(),
-                        new_data: Some(NewData::from_set(child_path, child_value)),
-                        is_volatile: ctx.is_volatile,
-                        database_id: ctx.database_id.clone(),
-                        project_id: ctx.project_id.clone(),
-                        query: ctx.query.clone(),
-                    };
-
-                    match self.validate_children(
-                        &child_ctx,
-                        full_new_data,
-                        &child_segments,
-                        &child_captures,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(false),
-                        Err(n) => needs.paths.extend(n.paths),
-                    }
+            // Recurse into children only if there are .validate rules deeper
+            if child_node.has_validate_below {
+                match self.validate_children(ctx, new_data, child_node, &child_path, captures) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(n) => needs.paths.extend(n.paths),
                 }
             }
         }

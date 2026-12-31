@@ -370,33 +370,29 @@ impl Database {
         }
         let updates = processed_updates;
 
-        // No eager `promote_path` — `can_write` builds a `NewData::Update`
+        // No eager `promote_path` — `can_write` gets a `NewData`
         // and the rules engine constructs `LazyUpdateSnapshot`s on demand.
         // Anything a rule actually reads (`data.*`, sibling-of-write under
         // `newData.*`) goes through `NeedsPromotion` and the retry loop
         // loads exactly that path. Untouched siblings are never fetched.
 
-        // First, check at the UPDATE path level with `NewData::Update` —
-        // the snapshot will be built lazily over (tree, path, updates).
+        // First, check at the UPDATE path level. The snapshots are built lazily
+        // over the tree and the whole update.
+        let new_data = NewData::from_update(path_str.to_string(), updates.clone());
         let update_path_allowed = self
-            .can_write(
-                client_id,
-                path_str,
-                Some(NewData::from_update(path_str.to_string(), updates.clone())),
-            )
+            .can_write(client_id, path_str, Some(new_data.clone()))
             .await;
 
         if !update_path_allowed {
             // Parent rule didn't grant access, check each child path individually
-            // (Firebase allows children to grant their own access even if parent denies)
-            for (key, value) in &updates {
+            // (Firebase allows children to grant their own access even if parent denies).
+            // Each is checked against what the whole update leaves, so keys that
+            // are only valid together pass and keys that break a rule together
+            // don't.
+            for key in updates.keys() {
                 let child_path = format!("{}/{}", path_str.trim_end_matches('/'), key);
                 if !self
-                    .can_write(
-                        client_id,
-                        &child_path,
-                        Some(NewData::from_set(child_path.clone(), value.clone())),
-                    )
+                    .can_write(client_id, &child_path, Some(new_data.clone()))
                     .await
                 {
                     let auth_summary = self.get_auth_summary(client_id);
