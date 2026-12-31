@@ -123,3 +123,64 @@ func TestCustomTokenIssuerMustBeProjectServiceAccount(t *testing.T) {
 		}
 	}
 }
+
+// Rules read an ID token's claims at auth.token, so all of them have to get
+// there. A rule like auth.token.firebase.sign_in_provider != 'anonymous' passes
+// for everyone when the claim is missing.
+func TestIDTokenClaimsReachRules(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := NewMultiValidator(nil)
+	cache := validator.firebaseValidator.idTokenKeyCache.set
+	cache.keys = map[string]*rsa.PublicKey{"key-1": &key.PublicKey}
+	cache.fetchedAt = time.Now()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss":            "https://securetoken.google.com/my-project",
+		"aud":            "my-project",
+		"sub":            "guest-1",
+		"user_id":        "guest-1",
+		"exp":            time.Now().Add(time.Hour).Unix(),
+		"email":          "a@example.com",
+		"email_verified": false,
+		"phone_number":   "+15555550100",
+		"role":           "gm",
+		"firebase": map[string]any{
+			"sign_in_provider": "anonymous",
+			"identities":       map[string]any{},
+			"tenant":           "tenant-1",
+		},
+	})
+	token.Header["kid"] = "key-1"
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := validator.ValidateForProject(signed, "secret", "admin-secret", "my-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.UID != "guest-1" || info.Provider != "anonymous" {
+		t.Errorf("got uid %q, provider %q; want guest-1, anonymous", info.UID, info.Provider)
+	}
+	firebase, _ := info.Token["firebase"].(map[string]any)
+	if firebase["sign_in_provider"] != "anonymous" || firebase["tenant"] != "tenant-1" {
+		t.Errorf("token.firebase: got %v", info.Token["firebase"])
+	}
+	for claim, want := range map[string]any{
+		"sub":              "guest-1",
+		"email":            "a@example.com",
+		"email_verified":   false,
+		"phone_number":     "+15555550100",
+		"role":             "gm",
+		"sign_in_provider": "anonymous",
+		"tenant":           "tenant-1",
+	} {
+		if got, ok := info.Token[claim]; !ok || got != want {
+			t.Errorf("token.%s: got %v (present: %v), want %v", claim, got, ok, want)
+		}
+	}
+}

@@ -397,33 +397,3 @@ func TestPeekTokenPayload(t *testing.T) {
 		t.Errorf("uid: got %v, want 'uid-value'", payload["uid"])
 	}
 }
-
-func TestFindRootClaims(t *testing.T) {
-	payload := map[string]any{
-		"iss":           "https://example.com",
-		"sub":           "user-123",
-		"aud":           "my-app",
-		"exp":           float64(9999999999),
-		"iat":           float64(1234567890),
-		"custom_field":  "custom_value",
-		"another_field": 42,
-	}
-
-	claims := findRootClaims(payload)
-
-	// Reserved claims should be filtered out
-	if _, ok := claims["iss"]; ok {
-		t.Error("iss should be filtered out")
-	}
-	if _, ok := claims["sub"]; ok {
-		t.Error("sub should be filtered out")
-	}
-
-	// Custom claims should remain
-	if claims["custom_field"] != "custom_value" {
-		t.Errorf("custom_field: got %v, want 'custom_value'", claims["custom_field"])
-	}
-	if claims["another_field"] != 42 {
-		t.Errorf("another_field: got %v, want 42", claims["another_field"])
-	}
-}

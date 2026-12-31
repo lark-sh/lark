@@ -184,9 +184,29 @@ impl Database {
                 // Include custom token claims if present
                 if let Some(ref token) = auth.token {
                     for (key, value) in token.iter() {
-                        // Skip standard JWT claims, only show custom ones
-                        if !["uid", "provider", "iat", "exp", "aud", "iss", "sub"]
-                            .contains(&key.as_str())
+                        // Skip what every ID token has, and personal details:
+                        // only show custom claims
+                        if ![
+                            "uid",
+                            "provider",
+                            "iat",
+                            "exp",
+                            "aud",
+                            "iss",
+                            "sub",
+                            "user_id",
+                            "auth_time",
+                            "firebase",
+                            "sign_in_provider",
+                            "identities",
+                            "tenant",
+                            "name",
+                            "picture",
+                            "email",
+                            "email_verified",
+                            "phone_number",
+                        ]
+                        .contains(&key.as_str())
                         {
                             let val_str = match value {
                                 serde_json::Value::String(s) => s.clone(),
