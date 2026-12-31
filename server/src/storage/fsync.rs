@@ -296,74 +296,61 @@ pub async fn file_size_async(path: &Path) -> i64 {
 ///
 /// Uses io_uring-based I/O via StreamWriter for efficient sequential writes.
 pub struct AppendFile {
-    writer: glommio::io::StreamWriter,
-    /// A second, independent handle to the same file used solely to issue
-    /// `fdatasync`. `StreamWriter` exposes no sync of its own (and is built with
-    /// sync-on-close disabled), so durability has to come from a separate fd.
-    /// `fdatasync` flushes the inode's dirty pages regardless of which fd wrote
-    /// them, so syncing this handle durably persists the StreamWriter's writes.
-    sync_handle: glommio::io::BufferedFile,
+    file: glommio::io::BufferedFile,
     size: u64,
     path: std::path::PathBuf,
 }
 
+/// Most bytes handed to the kernel in one write.
+const APPEND_CHUNK: usize = 1024 * 1024;
+
 impl AppendFile {
     /// Open or create a file in append mode.
     pub async fn open(path: &Path) -> io::Result<Self> {
-        use glommio::io::{OpenOptions, StreamWriterBuilder};
-
-        let file = OpenOptions::new()
+        let file = glommio::io::OpenOptions::new()
             .create(true)
             .write(true)
             .append(true)
             .buffered_open(path)
             .await?;
         io_trace::create(path, false);
-
         let size = file.file_size().await?;
 
-        let writer = StreamWriterBuilder::new(file)
-            .with_sync_on_close_disabled(true) // We control sync explicitly
-            .build();
-
-        // Independent handle on the same file, used only for fdatasync (see the
-        // field docs). Opened after the writer so the file is guaranteed to exist.
-        let sync_handle = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .buffered_open(path)
-            .await?;
-
         Ok(Self {
-            writer,
-            sync_handle,
+            file,
             size,
             path: path.to_path_buf(),
         })
     }
 
-    /// Write data to the file.
-    pub async fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        use futures::io::AsyncWriteExt;
-        self.writer.write_all(data).await?;
-        io_trace::write(&self.path, self.size, data);
-        self.size += data.len() as u64;
-        Ok(())
+    /// Append the start of `data` and return how many bytes of it went in. That
+    /// can be fewer than all of them: a disk that fills up takes what it has
+    /// room for. The caller carries on from there.
+    pub async fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let chunk = &data[..data.len().min(APPEND_CHUNK)];
+        #[cfg(test)]
+        let chunk = test_disk::take_room(chunk)?;
+        let written = self.file.write_at(chunk.to_vec(), self.size).await?;
+        if written == 0 && !chunk.is_empty() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        io_trace::write(&self.path, self.size, &chunk[..written]);
+        self.size += written as u64;
+        Ok(written)
     }
 
-    /// Flush buffered data to the file.
+    /// Make what was written durable.
     ///
-    /// When `fsync` is true, the data is also `fdatasync`'d so it is durable on
-    /// the physical device even across power loss. When false, the data only
-    /// reaches the OS page cache: it survives a process crash (the kernel writes
-    /// it back), but not a power loss or kernel panic before writeback.
+    /// When `fsync` is true, the data is `fdatasync`'d so it is durable on the
+    /// physical device even across power loss. When false this does nothing:
+    /// the data is in the OS page cache, where it survives a process crash (the
+    /// kernel writes it back), but not a power loss or kernel panic before
+    /// writeback.
     pub async fn sync(&mut self, fsync: bool) -> io::Result<()> {
-        use futures::io::AsyncWriteExt;
-        // flush() awaits completion of the buffered write, so afterwards the
-        // bytes are in the page cache; fdatasync then forces them to the device.
-        self.writer.flush().await?;
         if fsync {
-            self.sync_handle.fdatasync().await?;
+            #[cfg(test)]
+            test_disk::check_sync()?;
+            self.file.fdatasync().await?;
             io_trace::sync(&self.path);
         }
         Ok(())
@@ -371,20 +358,54 @@ impl AppendFile {
 
     /// Close the file.
     pub async fn close(self) -> io::Result<()> {
-        use futures::io::AsyncWriteExt;
-        let Self {
-            mut writer,
-            sync_handle,
-            ..
-        } = self;
-        writer.close().await?;
-        sync_handle.close().await?;
+        self.file.close().await?;
         Ok(())
     }
 
     /// Get the current file size.
     pub fn size(&self) -> u64 {
         self.size
+    }
+}
+
+/// A disk that fills up or fails for `AppendFile`, on the calling thread only.
+#[cfg(test)]
+pub(crate) mod test_disk {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static ROOM: Cell<Option<usize>> = const { Cell::new(None) };
+        static SYNC_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Bytes left on the disk. None is no limit.
+    pub(crate) fn set_room(room: Option<usize>) {
+        ROOM.set(room);
+    }
+
+    pub(crate) fn set_sync_fails(fails: bool) {
+        SYNC_FAILS.set(fails);
+    }
+
+    /// The part of `data` there is room for, or the error a full disk gives.
+    pub(super) fn take_room(data: &[u8]) -> io::Result<&[u8]> {
+        let Some(room) = ROOM.get() else {
+            return Ok(data);
+        };
+        if room == 0 && !data.is_empty() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let taken = room.min(data.len());
+        ROOM.set(Some(room - taken));
+        Ok(&data[..taken])
+    }
+
+    pub(super) fn check_sync() -> io::Result<()> {
+        if SYNC_FAILS.get() {
+            return Err(io::Error::other("fdatasync failed"));
+        }
+        Ok(())
     }
 }
 

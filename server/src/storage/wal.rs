@@ -30,6 +30,10 @@ pub struct WalWriter {
     last_append_bytes: u64,
     /// In-memory write buffer — flushed to disk on sync().
     buffer: Vec<u8>,
+    /// How much of `buffer` is in the file already, after a flush that failed
+    /// partway. The next flush continues from here, so the line that was cut
+    /// short is completed rather than followed by a second copy of itself.
+    flushed: usize,
 }
 
 impl WalWriter {
@@ -64,6 +68,7 @@ impl WalWriter {
             sequence,
             last_append_bytes: 0,
             buffer: Vec::new(),
+            flushed: 0,
         };
 
         // Open the file for writing
@@ -141,38 +146,64 @@ impl WalWriter {
     /// power loss; when false, data only reaches the OS page cache (crash-safe
     /// against process death, but not power loss). See `FSYNC_ON_WAL_FLUSH`.
     ///
-    /// Returns true if the WAL file was rotated (size exceeded threshold).
+    /// Returns true if the WAL file was rotated (size exceeded threshold). On an
+    /// error the buffer is kept, and the next call tries again.
     pub async fn sync(&mut self, fsync: bool) -> io::Result<bool> {
+        // A rotation that failed left no file open.
+        if self.current_file.is_none() {
+            self.open_file(fsync).await?;
+        }
         if self.buffer.is_empty() {
             return Ok(false);
         }
+        self.flush(fsync).await?;
 
-        if let Some(ref mut file) = self.current_file {
-            file.write(&self.buffer).await?;
-            file.sync(fsync).await?;
-            self.buffer.clear();
-
-            // Rotate if file is too large
-            let max_size = io_trace::wal_rotation_size().unwrap_or(WAL_MAX_FILE_SIZE);
-            if file.size() > max_size {
-                self.rotate(fsync).await?;
-                return Ok(true);
-            }
+        // Rotate if file is too large
+        let max_size = io_trace::wal_rotation_size().unwrap_or(WAL_MAX_FILE_SIZE);
+        if self
+            .current_file
+            .as_ref()
+            .is_some_and(|f| f.size() > max_size)
+        {
+            self.rotate(fsync).await?;
+            return Ok(true);
         }
 
         Ok(false)
     }
 
+    /// Write the buffer to the open file, sync it, and empty the buffer.
+    async fn flush(&mut self, fsync: bool) -> io::Result<()> {
+        let Some(file) = self.current_file.as_mut() else {
+            return Err(io::Error::other("no WAL file is open"));
+        };
+        while self.flushed < self.buffer.len() {
+            self.flushed += file.write(&self.buffer[self.flushed..]).await?;
+        }
+        if let Err(e) = file.sync(fsync).await {
+            // The kernel may have given up on these bytes, so a later sync that
+            // succeeds says nothing about them. Write them all again: they are
+            // whole lines, and replaying lines twice gives the same data.
+            self.flushed = 0;
+            return Err(e);
+        }
+        self.buffer.clear();
+        self.flushed = 0;
+        Ok(())
+    }
+
     /// Flush any remaining buffer and close the current WAL file.
     pub async fn close(&mut self) -> io::Result<()> {
-        if let Some(mut file) = self.current_file.take() {
-            if !self.buffer.is_empty() {
-                file.write(&self.buffer).await?;
-                self.buffer.clear();
+        if self.current_file.is_none() {
+            if self.buffer.is_empty() {
+                return Ok(());
             }
-            // Always fdatasync on close — clean shutdown must be durable
-            // regardless of the steady-state FSYNC_ON_WAL_FLUSH setting.
-            file.sync(true).await?;
+            self.open_file(true).await?;
+        }
+        // Always fdatasync on close — clean shutdown must be durable
+        // regardless of the steady-state FSYNC_ON_WAL_FLUSH setting.
+        self.flush(true).await?;
+        if let Some(file) = self.current_file.take() {
             file.close().await?;
         }
         Ok(())
@@ -487,6 +518,7 @@ impl WalReader {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fsync::test_disk;
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
@@ -1232,5 +1264,109 @@ mod tests {
             "Deserialized sequence should be 0 (default)"
         );
         assert_eq!(parsed.path, "/test");
+    }
+
+    /// A test_disk setting that is undone however the test ends. Test threads
+    /// are reused, and the settings belong to the thread.
+    struct TestDisk;
+    impl TestDisk {
+        fn with_room(room: usize) -> Self {
+            test_disk::set_room(Some(room));
+            Self
+        }
+        fn fix(&self) {
+            test_disk::set_room(None);
+            test_disk::set_sync_fails(false);
+        }
+    }
+    impl Drop for TestDisk {
+        fn drop(&mut self) {
+            self.fix();
+        }
+    }
+
+    async fn paths_in(dir: &Path) -> Vec<String> {
+        let entries = WalReader::new(dir).read_all().await.unwrap();
+        entries.into_iter().map(|e| e.path).collect()
+    }
+
+    #[test]
+    fn test_wal_flush_continues_a_line_the_disk_cut_short() {
+        block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let dir = temp_dir.path().join("wal");
+            let mut writer = WalWriter::new(&dir).await.unwrap();
+            writer.append_one(&WalEntry::set("/a", json!(1))).unwrap();
+            writer.sync(false).await.unwrap();
+
+            // Room for /b's line and part of /c's.
+            writer.append_one(&WalEntry::set("/b", json!(2))).unwrap();
+            writer.append_one(&WalEntry::set("/c", json!(3))).unwrap();
+            let disk = TestDisk::with_room(writer.buffer.len() - 5);
+            assert!(
+                writer.sync(false).await.is_err(),
+                "not all of it is on disk"
+            );
+            assert!(writer.sync(false).await.is_err(), "and still isn't");
+
+            // The disk has room again, and more was written meanwhile.
+            writer.append_one(&WalEntry::set("/d", json!(4))).unwrap();
+            disk.fix();
+            writer.sync(false).await.unwrap();
+            assert_eq!(paths_in(&dir).await, ["/a", "/b", "/c", "/d"]);
+
+            // The same at shutdown.
+            writer.append_one(&WalEntry::set("/e", json!(5))).unwrap();
+            let disk = TestDisk::with_room(7);
+            assert!(writer.sync(false).await.is_err());
+            disk.fix();
+            writer.close().await.unwrap();
+            assert_eq!(paths_in(&dir).await, ["/a", "/b", "/c", "/d", "/e"]);
+        });
+    }
+
+    #[test]
+    fn test_wal_writes_again_what_a_failed_fdatasync_may_have_lost() {
+        block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let dir = temp_dir.path().join("wal");
+            let mut writer = WalWriter::new(&dir).await.unwrap();
+            let disk = TestDisk;
+            test_disk::set_sync_fails(true);
+            writer.append_one(&WalEntry::set("/a", json!(1))).unwrap();
+            assert!(writer.sync(true).await.is_err());
+            writer.append_one(&WalEntry::set("/b", json!(2))).unwrap();
+            disk.fix();
+            writer.sync(true).await.unwrap();
+            assert_eq!(paths_in(&dir).await, ["/a", "/a", "/b"]);
+        });
+    }
+
+    #[test]
+    fn test_wal_flush_after_a_failed_rotation_reports_the_truth() {
+        block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let dir = temp_dir.path().join("wal");
+            let away = temp_dir.path().join("away");
+            let mut writer = WalWriter::new(&dir).await.unwrap();
+
+            // Big enough to rotate, but the next file can't be created.
+            let big = "x".repeat(WAL_MAX_FILE_SIZE as usize + 1);
+            writer
+                .append_one(&WalEntry::set("/big", json!(big)))
+                .unwrap();
+            std::fs::rename(&dir, &away).unwrap();
+            assert!(writer.sync(false).await.is_err());
+
+            writer.append_one(&WalEntry::set("/a", json!(1))).unwrap();
+            assert!(
+                writer.sync(false).await.is_err(),
+                "there is no file to write to, so nothing was saved"
+            );
+
+            std::fs::rename(&away, &dir).unwrap();
+            writer.sync(false).await.unwrap();
+            assert_eq!(paths_in(&dir).await, ["/big", "/a"]);
+        });
     }
 }
