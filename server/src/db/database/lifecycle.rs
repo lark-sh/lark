@@ -58,6 +58,7 @@ impl Database {
             promotion_stats: PromotionStats::new(),
             write_rate_limiter: WriteRateLimiter::new(),
             max_rules_loads: max_rules_loads(),
+            wal_sync_interval: Duration::from_millis(wal_sync_interval_ms()),
         }
     }
 
@@ -112,6 +113,7 @@ impl Database {
             promotion_stats: PromotionStats::new(),
             write_rate_limiter: WriteRateLimiter::new(),
             max_rules_loads: max_rules_loads(),
+            wal_sync_interval: Duration::from_millis(wal_sync_interval_ms()),
         }
     }
 

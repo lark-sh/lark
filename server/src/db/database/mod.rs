@@ -58,7 +58,7 @@ use crate::protocol::{
 use crate::rules::{
     AuthInfo as RulesAuthInfo, Evaluator, NewData, RuleSet, RulesContext, TreeGetter, WriteSet,
 };
-use crate::storage::{WalEntry, WalOp, WalReader, WalWriter, read_file_async};
+use crate::storage::{WalOp, WalReader, WalWriter, read_file_async};
 
 /// Wrapper around Arc<RwLock<Tree>> that implements TreeGetter.
 /// This allows rules evaluation to access the tree without holding
@@ -975,6 +975,10 @@ pub struct Database {
     /// Most blob paths one request's rules may load, copied from
     /// `max_rules_loads()` when the database is created.
     max_rules_loads: usize,
+
+    /// How often the WAL is flushed, copied from `wal_sync_interval_ms()` when
+    /// the database is created. Zero is synchronous durability: before each ACK.
+    wal_sync_interval: Duration,
 }
 
 /// Handle to interact with a database.

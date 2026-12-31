@@ -21,41 +21,27 @@ impl Database {
         }
     }
 
-    /// Attempt to recover WAL after failure.
-    /// Tries a test write + sync. If successful, clears the failure flag.
+    /// Attempt to recover WAL after failure, by flushing the entries that
+    /// couldn't be written. They stay buffered until they are on disk, so this
+    /// tests the disk with data that has to be written anyway.
     pub(super) async fn try_recover_wal(&mut self) {
-        if !self.wal_failed {
+        if !self.wal_failed || self.wal_writer.is_none() {
             return;
         }
 
-        if let Some(ref mut writer) = self.wal_writer {
-            // Attempt a test write (no-op WAL entry) + sync
-            let test_entry = WalEntry::set("/__wal_recovery_test", Value::Bool(true));
-            match writer.append_one(&test_entry) {
-                Ok(_) => match writer.sync(fsync_on_wal_flush()).await {
-                    Ok(_) => {
-                        self.wal_failed = false;
-                        self.wal_dirty = false;
-                        self.wal_pending_entries = 0;
-                        self.wal_pending_bytes = 0;
-                        info!(
-                            "[STORAGE INTEGRITY] {}: WAL recovered. Resuming normal write operations.",
-                            self.id
-                        );
-                    }
-                    Err(e) => {
-                        debug!(
-                            "[STORAGE INTEGRITY] {}: WAL recovery sync failed (will retry): {}",
-                            self.id, e
-                        );
-                    }
-                },
-                Err(e) => {
-                    debug!(
-                        "[STORAGE INTEGRITY] {}: WAL recovery write failed (will retry): {}",
-                        self.id, e
-                    );
-                }
+        match self.flush_wal().await {
+            Ok(()) => {
+                self.wal_failed = false;
+                info!(
+                    "[STORAGE INTEGRITY] {}: WAL recovered. Resuming normal write operations.",
+                    self.id
+                );
+            }
+            Err(e) => {
+                debug!(
+                    "[STORAGE INTEGRITY] {}: WAL recovery failed (will retry): {}",
+                    self.id, e
+                );
             }
         }
     }
@@ -191,37 +177,78 @@ impl Database {
         if !self.wal_dirty {
             return;
         }
+        if let Err(e) = self.flush_wal().await {
+            self.set_wal_failed();
+            error!("[STORAGE INTEGRITY] {}: WAL sync failed: {}", self.id, e);
+        }
+    }
 
-        let entries = self.wal_pending_entries;
-        let bytes = self.wal_pending_bytes;
+    async fn flush_wal(&mut self) -> std::io::Result<()> {
+        let Some(writer) = self.wal_writer.as_mut() else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let rotated = writer.sync(fsync_on_wal_flush()).await?;
+        let duration = start.elapsed();
 
-        if let Some(ref mut writer) = self.wal_writer {
-            let start = Instant::now();
-            match writer.sync(fsync_on_wal_flush()).await {
-                Ok(rotated) => {
-                    let duration = start.elapsed();
-                    self.wal_dirty = false;
-                    self.wal_pending_entries = 0;
-                    self.wal_pending_bytes = 0;
+        self.wal_dirty = false;
+        let entries = std::mem::take(&mut self.wal_pending_entries);
+        let bytes = std::mem::take(&mut self.wal_pending_bytes);
+        debug!(
+            "[WAL Sync] {}: flushed {} entries ({} bytes) in {:?}",
+            self.id, entries, bytes, duration
+        );
 
-                    debug!(
-                        "[WAL Sync] {}: flushed {} entries ({} bytes) in {:?}",
-                        self.id, entries, bytes, duration
-                    );
+        // Record WAL flush stats
+        crate::metrics::record_wal_flush(duration, entries, bytes);
 
-                    // Record WAL flush stats
-                    crate::metrics::record_wal_flush(duration, entries, bytes);
+        if rotated {
+            tracing::debug!("[Persistence] {}: WAL rotated", self.id);
+            self.notify_compaction().await;
+        }
+        Ok(())
+    }
 
-                    if rotated {
-                        tracing::debug!("[Persistence] {}: WAL rotated", self.id);
-                        self.notify_compaction().await;
-                    }
-                }
-                Err(e) => {
-                    self.set_wal_failed();
-                    error!("[STORAGE INTEGRITY] {}: WAL sync failed: {}", self.id, e);
-                }
+    /// Synchronous durability: put the WAL on disk before a write is answered.
+    /// If that fails, the write's ACK becomes a NACK.
+    ///
+    /// The write itself stays. Listeners have been told about it, it is what the
+    /// next read returns, and it goes to disk if the WAL recovers, so the NACK
+    /// means "not known to be saved". The request ID stays in the deduplication
+    /// history for the same reason: sending the write again under that ID must
+    /// not apply an increment twice.
+    pub(super) async fn sync_before_answer(
+        &mut self,
+        client_id: &str,
+        msg: &ClientMessage,
+        response: Option<ServerMessage>,
+    ) -> Option<ServerMessage> {
+        // After a failure, housekeeping is what tries the disk again.
+        if self.wal_dirty && !self.wal_failed {
+            self.sync_wal().await;
+        }
+        if !self.wal_failed || !self.is_stored_write(msg) {
+            return response;
+        }
+        let Some(request_id) = response.as_ref().and_then(|r| r.ack.clone()) else {
+            return response;
+        };
+        self.record_nacked_write(client_id, &request_id);
+        Some(ServerMessage::nack(
+            &request_id,
+            error::UNAVAILABLE,
+            "Storage unavailable (write not saved to disk)",
+        ))
+    }
+
+    /// Whether `msg` is a write that goes to the WAL.
+    fn is_stored_write(&self, msg: &ClientMessage) -> bool {
+        match msg.op.as_str() {
+            op::SET | op::UPDATE | op::REMOVE => {
+                !self.is_volatile_path(msg.path.as_deref().unwrap_or("/"))
             }
+            op::TRANSACTION => true,
+            _ => false,
         }
     }
 

@@ -14,7 +14,7 @@ impl Database {
         // disconnect so reconnecting clients still get deduplication protection.
 
         // Attempt WAL recovery if in failed state
-        // This runs every ~5s (housekeeping interval) and is cheap (one small write + sync)
+        // This runs every ~5s (housekeeping interval) and is cheap (one flush of what is buffered)
         self.try_recover_wal().await;
 
         // Evict idle promoted paths back to Sentinel to reclaim memory.

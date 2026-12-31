@@ -443,6 +443,8 @@ Writes go to a write-ahead log (WAL) that is compacted into the blob on disk. Tw
 | **Synchronous** | `0` | `false` | Each write is flushed to the page cache before its ACK. No in-memory loss window; survives process crash but not power loss. |
 | **Strict** | `0` | `true` | Each write is flushed **and** `fdatasync`'d before its ACK, so a delivered ACK means the write is durable on the device. Highest per-write latency. |
 
+With an interval of `0`, a write whose flush fails (a full disk, for example) is NACKed with `unavailable`. That means it isn't known to be saved, not that it was undone: subscribers have already received it, reads return it, and it goes to disk if the disk recovers. A restart before then loses it.
+
 Because the interval is in-memory buffering (not batching for throughput on a single connection), lowering it or setting it to `0` increases the fsync/flush rate and therefore write latency. Pick the weakest setting that meets your data-loss tolerance. These are process-wide (all databases on the node share them), set once at startup. See [Durability in TESTING.md](../TESTING.md#durability) for what each mode can lose in each kind of crash.
 
 ### `lark-edge` (the gateway / coordinator)

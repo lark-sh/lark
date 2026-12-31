@@ -1,4 +1,6 @@
 use super::*;
+use crate::storage::WalEntry;
+use crate::storage::fsync::test_disk;
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -4397,5 +4399,125 @@ fn test_update_above_view_patches_without_loading_it() {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["ev"], json!("put"));
         assert_eq!(sent[0]["v"], json!({"hp": 3}));
+    })
+}
+
+// =============================================================================
+// WAL failures
+// =============================================================================
+
+/// A disk with only so many bytes left, until this is dropped.
+struct FullDisk;
+impl FullDisk {
+    fn with_room(room: usize) -> Self {
+        test_disk::set_room(Some(room));
+        Self
+    }
+}
+impl Drop for FullDisk {
+    fn drop(&mut self) {
+        test_disk::set_room(None);
+    }
+}
+
+/// The last message `client` was sent, as JSON.
+fn last_message(messages: &Arc<Mutex<Vec<Vec<u8>>>>) -> Value {
+    let messages = messages.lock().unwrap();
+    serde_json::from_slice(messages.last().expect("no message")).unwrap()
+}
+
+async fn wal_paths(dir: &std::path::Path) -> Vec<String> {
+    let entries = WalReader::new(&dir.join("wal")).read_all().await.unwrap();
+    entries.into_iter().map(|e| e.path).collect()
+}
+
+#[test]
+fn test_strict_mode_nacks_a_write_the_disk_refused() {
+    block_on(async {
+        let (mut db, temp_dir) = make_blob_backed_db(json!({"n": 1})).await;
+        db.wal_sync_interval = Duration::ZERO;
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                ".read": true, ".write": true, "live": {".volatile": true}
+            }}))
+            .unwrap(),
+        );
+        let (conn, writer) = MockConnection::new();
+        db.add_client_internal("writer", None, "conn1", conn);
+        let (conn, listener) = MockConnection::new();
+        db.add_client_internal("listener", None, "conn2", conn);
+        let subscribe = write_msg("sb", "/n", None, "s1");
+        db.handle_protocol_message("listener", subscribe).await;
+        db.promote_path("/n").await.unwrap();
+
+        let increment = || write_msg("s", "/n", Some(json!({".sv": {"increment": 1}})), "w1");
+        let disk = FullDisk::with_room(4);
+        db.handle_protocol_message("writer", increment()).await;
+        let answer = last_message(&writer);
+        assert_eq!(answer["n"], json!("w1"), "{}", answer);
+        assert_eq!(answer["e"], json!(error::UNAVAILABLE));
+
+        // The listener was told, and reads agree with what it was told.
+        assert_eq!(last_message(&listener)["v"], json!(2));
+        db.handle_protocol_message("writer", write_msg("o", "/n", None, "r1"))
+            .await;
+        let answer = last_message(&writer);
+        assert_eq!((&answer["oc"], &answer["ov"]), (&json!("r1"), &json!(2)));
+
+        // Volatile writes don't go to disk, so they are still accepted.
+        db.handle_protocol_message("writer", write_msg("s", "/live/x", Some(json!(1)), "w2"))
+            .await;
+        assert_eq!(last_message(&writer)["a"], json!("w2"));
+
+        // Sent again under its ID, the write is refused until it is on disk, and
+        // is never applied twice.
+        db.handle_protocol_message("writer", increment()).await;
+        assert_eq!(last_message(&writer)["n"], json!("w1"));
+        drop(disk);
+        db.try_recover_wal().await;
+        assert!(!db.is_wal_failed());
+        db.handle_protocol_message("writer", increment()).await;
+        assert_eq!(last_message(&writer)["a"], json!("w1"));
+        assert_eq!(db.tree.read().unwrap().get_value_str("/n"), Some(json!(2)));
+        assert_eq!(wal_paths(temp_dir.path()).await, ["/n"]);
+    })
+}
+
+#[test]
+fn test_wal_recovery_leaves_nothing_of_its_own_in_the_database() {
+    block_on(async {
+        let (mut db, temp_dir) = make_blob_backed_db(json!({"n": 1})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("c", None, "conn1", conn);
+
+        let disk = FullDisk::with_room(10);
+        db.handle_set("c", &write_msg("s", "/a", Some(json!("kept")), "w1"))
+            .await;
+        db.sync_wal().await;
+        assert!(db.is_wal_failed());
+        for _ in 0..3 {
+            db.try_recover_wal().await;
+            assert!(db.is_wal_failed(), "the disk is still full");
+        }
+        drop(disk);
+        db.try_recover_wal().await;
+        assert!(!db.is_wal_failed());
+
+        db.handle_set("c", &write_msg("s", "/b", Some(json!("after")), "w2"))
+            .await;
+        db.sync_wal().await;
+        assert_eq!(wal_paths(temp_dir.path()).await, ["/a", "/b"]);
+
+        let mut reloaded = Database::new_with_persistence(
+            "test/evict".to_string(),
+            "test".to_string(),
+            temp_dir.path().to_path_buf(),
+        );
+        reloaded.load_from_disk().await.unwrap();
+        reloaded.promote_path_deep("/").await.unwrap();
+        assert_eq!(
+            reloaded.tree.read().unwrap().get_value_str("/"),
+            Some(json!({"a": "kept", "b": "after", "n": 1}))
+        );
     })
 }
