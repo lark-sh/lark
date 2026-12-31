@@ -28,6 +28,7 @@ Some requests that used to succeed are now denied:
 - Transaction operations named `set`, `update` or `remove`, and updates to a path with a trailing slash, no longer skip `.validate` rules. Unknown transaction operations are refused.
 - A transaction condition can no longer be used to test a value the client isn't allowed to read.
 - A negative query limit is refused. It passed rules that cap the limit and returned everything.
+- A read whose query the server would only partly apply is refused: a shallow read with a query, both `limitToFirst` and `limitToLast`, two starts or two ends (such as `startAt` and `startAfter`), or `equalTo` with a range. A client could use the part that was ignored to satisfy a rule like `query.equalTo === auth.uid` and read the rest of the data. The SDKs never send these.
 - A client can no longer be joined to the session, and the auth, of an earlier client that disconnected while the edge was still connecting it or while the backend was overloaded.
 - Signing out or changing user on an open connection always takes effect. Firebase SDK sign-outs were ignored, as were auth changes sent while the connection was being set up. If the server can't be told about the change, the client is disconnected.
 - A key containing `"` or `\` can no longer break or alter the events other clients receive.
