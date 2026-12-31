@@ -11,10 +11,10 @@ pub(super) fn stores_nothing(value: &Value) -> bool {
     }
 }
 
-/// The NACK for a query whose limit is out of range, sent before the rules see
-/// the query: they compare the number the client sent.
-fn nack_invalid_limit(request_id: &str, query: Option<&QueryParams>) -> Option<ServerMessage> {
-    let e = query?.check_limits().err()?;
+/// The NACK for a query that isn't valid, sent before the rules see it: they
+/// judge what the client sent.
+fn nack_invalid_query(request_id: &str, query: Option<&QueryParams>) -> Option<ServerMessage> {
+    let e = query?.check().err()?;
     Some(ServerMessage::nack(
         request_id,
         error::INVALID_DATA,
@@ -72,7 +72,7 @@ impl Database {
 
         // Parse query parameters (only build rules query HashMap if rules use query.*)
         let query_params = QueryParams::from_message(msg);
-        if let Some(nack) = nack_invalid_limit(request_id, query_params.as_ref()) {
+        if let Some(nack) = nack_invalid_query(request_id, query_params.as_ref()) {
             return Some(nack);
         }
         let rules_query = if self.rules_use_query() {
@@ -293,8 +293,17 @@ impl Database {
         }
 
         let query_params = QueryParams::from_message(msg);
-        if let Some(nack) = nack_invalid_limit(request_id, query_params.as_ref()) {
+        if let Some(nack) = nack_invalid_query(request_id, query_params.as_ref()) {
             return Some(nack);
+        }
+        // A shallow read lists every child, whatever the query, so the rules must
+        // not approve it for the query.
+        if msg.shallow == Some(true) && query_params.as_ref().is_some_and(QueryParams::is_query) {
+            return Some(ServerMessage::nack(
+                request_id,
+                error::INVALID_DATA,
+                "A shallow read can't have a query",
+            ));
         }
 
         // Only build query HashMap if rules reference query.*
