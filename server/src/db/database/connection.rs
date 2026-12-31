@@ -309,17 +309,24 @@ impl Database {
             }
         }
 
-        // Validate all conditions. Promotion is idempotent, so dedup repeated
-        // condition paths within the transaction — promoting a path twice is
-        // wasted disk work and an avoidable amplification vector (audit M-2).
+        // Validate all conditions. Repeated conditions on a path are checked
+        // against what the first ones found: loading, copying and hashing a large
+        // value once per operation could hold up the database.
         //
         // A condition's answer says whether a guess at the stored value is
         // right, so it is a read of its path: it takes the same permission and
         // the same size limit as one, both checked before anything is loaded.
-        let mut promoted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        #[derive(Default)]
+        struct Known<'a> {
+            /// The stored value, once a condition with that value has held.
+            value: Option<&'a Value>,
+            /// The stored value's hash, once a condition has asked for it.
+            hash: Option<String>,
+        }
+        let mut known_paths: HashMap<&str, Known> = HashMap::new();
         for op in operations {
             if op.op == "c" {
-                if promoted.insert(op.path.as_str()) {
+                if !known_paths.contains_key(op.path.as_str()) {
                     if !self.can_read(client_id, &op.path, None).await {
                         debug!(
                             "NACK {}: TRANSACTION condition needs read permission at {} for client {} | auth: {}",
@@ -365,41 +372,41 @@ impl Database {
                     }
                 }
 
-                let path = Path::parse(&op.path);
-                let current_value = self.tree.read().unwrap().get(&path).map(|n| n.to_value());
-
-                if let Some(ref expected) = op.value {
-                    // Value-based condition
-                    let current_val = current_value.as_ref().unwrap_or(&Value::Null);
-                    if current_val != expected {
-                        return Some(ServerMessage::nack(
-                            request_id,
-                            error::CONDITION_FAILED,
-                            "condition not met",
-                        ));
+                let stored = || {
+                    let path = Path::parse(&op.path);
+                    let tree = self.tree.read().unwrap();
+                    tree.get(&path).map_or(Value::Null, |n| n.to_value())
+                };
+                let known = known_paths.entry(op.path.as_str()).or_default();
+                // No value and no hash means the path must be empty.
+                let (holds, message) = match (&op.value, &op.hash) {
+                    (None, Some(hash)) => {
+                        let stored_hash = known.hash.get_or_insert_with(|| match known.value {
+                            Some(value) => compute_value_hash(value),
+                            None => compute_value_hash(&stored()),
+                        });
+                        (stored_hash == hash, "hash mismatch")
                     }
-                } else if let Some(ref hash) = op.hash {
-                    // Hash-based condition check
-                    let current_val = current_value.as_ref().unwrap_or(&Value::Null);
-                    let current_hash = compute_value_hash(current_val);
-                    if &current_hash != hash {
-                        return Some(ServerMessage::nack(
-                            request_id,
-                            error::CONDITION_FAILED,
-                            "hash mismatch",
-                        ));
+                    (expected, _) => {
+                        let message = match expected {
+                            Some(_) => "condition not met",
+                            None => "expected null but path exists",
+                        };
+                        let expected = expected.as_ref().unwrap_or(&Value::Null);
+                        let holds = match known.value {
+                            Some(value) => value == expected,
+                            None => stored() == *expected,
+                        };
+                        known.value = Some(expected);
+                        (holds, message)
                     }
-                } else {
-                    // No value and no hash means expecting null/non-existent.
-                    // Checking `is_some()` alone isn't enough: a path loaded as
-                    // missing sits in the tree as a Null marker.
-                    if current_value.as_ref().is_some_and(|v| !v.is_null()) {
-                        return Some(ServerMessage::nack(
-                            request_id,
-                            error::CONDITION_FAILED,
-                            "expected null but path exists",
-                        ));
-                    }
+                };
+                if !holds {
+                    return Some(ServerMessage::nack(
+                        request_id,
+                        error::CONDITION_FAILED,
+                        message,
+                    ));
                 }
             }
         }
