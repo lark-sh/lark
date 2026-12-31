@@ -103,6 +103,15 @@ impl Database {
         }
     }
 
+    /// Close every client the database still has, and those waiting to join it,
+    /// so they reconnect instead of talking to a database that has stopped.
+    async fn close_remaining_clients(&mut self) {
+        for client in self.clients.values() {
+            client.conn.close();
+        }
+        self.drain_inbox_with_error("Database stopped").await;
+    }
+
     /// Run the database message loop.
     /// Event-driven using Glommio's local_channel with message batching.
     /// Drains up to `LARK_DB_BATCH_MAX_MESSAGES` messages (default 128) or
@@ -350,6 +359,10 @@ impl Database {
 
         // Drop blob session (owns the IO handle — closes on drop)
         self.blob_session.take();
+
+        // Last, with nothing awaited between this and the caller forgetting the
+        // database: anything that joined while the WAL was closing is in here.
+        self.close_remaining_clients().await;
 
         debug!("Database {} stopped", self.id);
     }

@@ -104,6 +104,9 @@ pub struct CoreHandler {
     /// Buffered messages for clients pending config: client_id -> messages
     pending_client_messages: RefCell<HashMap<String, Vec<BufferedMessage>>>,
 
+    /// Messages refused because a database's inbox was full. Throttles the log.
+    refused_messages: Cell<u64>,
+
     /// Latest auth for clients still pending config: client_id -> auth.
     /// An AUTH_CHANGED can arrive before the client's CONNECT is processed
     /// (while it's buffered waiting on project config). Dropping it would leave
@@ -177,6 +180,7 @@ impl CoreHandler {
             project_configs: RefCell::new(HashMap::new()),
             pending_configs: RefCell::new(HashMap::new()),
             pending_client_messages: RefCell::new(HashMap::new()),
+            refused_messages: Cell::new(0),
             pending_client_auth: RefCell::new(HashMap::new()),
             client_databases: RefCell::new(HashMap::new()),
             evicted_databases: RefCell::new(std::collections::HashSet::new()),
@@ -1077,7 +1081,7 @@ impl CoreHandler {
                         _ => {}
                     }
 
-                    db_handle.send_message_with_timestamps(client.id.clone(), message, timestamps);
+                    self.queue_message(&db_handle, &client, message, timestamps);
                 }
                 Ok((None, response)) => {
                     if let Some(resp) = response {
@@ -1110,8 +1114,66 @@ impl CoreHandler {
                 _ => {}
             }
 
-            db_handle.send_message_with_timestamps(client.id.clone(), message, timestamps);
+            self.queue_message(&db_handle, &client, message, timestamps);
         }
+    }
+
+    /// Hands a client's message to its database, or refuses it if the database
+    /// has too many waiting already.
+    fn queue_message(
+        &self,
+        db_handle: &DatabaseHandle,
+        client: &Rc<VirtualClient>,
+        message: ClientMessage,
+        timestamps: Option<crate::metrics::MessageTimestamps>,
+    ) {
+        if let Err(refused) =
+            db_handle.send_message_with_timestamps(client.id.clone(), message, timestamps)
+        {
+            self.refuse_overflow(db_handle, client, &refused);
+        }
+    }
+
+    /// Deals with a message that didn't fit in its database's inbox.
+    ///
+    /// A REST request is NACKed. Any other client is dropped: what it sends next
+    /// may build on the refused message, and when it reconnects it sends again
+    /// whatever it has no answer for. A keepalive, or a write the client marked
+    /// volatile and expects no answer to, is only dropped itself.
+    fn refuse_overflow(
+        &self,
+        db_handle: &DatabaseHandle,
+        client: &Rc<VirtualClient>,
+        refused: &ClientMessage,
+    ) {
+        let request_id = refused.request_id.as_deref().unwrap_or("");
+        let expendable = refused.op == op::PING || refused.is_volatile();
+        let is_rest = client.protocol == crate::transport::protocol_id::REST;
+        if (request_id.is_empty() && expendable) || (!request_id.is_empty() && is_rest) {
+            let n = self.refused_messages.get() + 1;
+            self.refused_messages.set(n);
+            if n == 1 || n.is_multiple_of(1000) {
+                warn!(
+                    "Refused a message ({:?}) from client {}: the inbox of database {} is full (total refused on this core: {})",
+                    refused.op, client.id, db_handle.id, n
+                );
+            }
+            if !request_id.is_empty()
+                && let Ok(data) =
+                    ServerMessage::nack(request_id, error::UNAVAILABLE, "database is overloaded")
+                        .encode()
+            {
+                let _ = client.try_send(data.into(), false);
+            }
+            return;
+        }
+
+        warn!(
+            "Dropping client {}: the inbox of database {} is full, so its message ({:?}) can't be handled",
+            client.id, db_handle.id, refused.op
+        );
+        client.close();
+        self.on_disconnect(client.clone());
     }
 
     /// Get database count on this core.
@@ -1216,6 +1278,12 @@ impl ProxyHandler for CoreHandler {
             ts.stamp_handler_receive();
         }
 
+        // The edge may still be sending for a client that was dropped here.
+        if client.is_closed() {
+            trace!("Message from closed client: {}", client.id);
+            return;
+        }
+
         // Get the database handle
         let database_id = match self.client_databases.borrow().get(&client.id) {
             Some((id, _)) => id.clone(),
@@ -1266,7 +1334,7 @@ impl ProxyHandler for CoreHandler {
                     }
 
                     // Route to database
-                    db_handle.send_message_with_timestamps(client.id.clone(), message, timestamps);
+                    self.queue_message(&db_handle, &client, message, timestamps);
                 }
                 Ok((None, response)) => {
                     if let Some(resp) = response {
@@ -1297,7 +1365,7 @@ impl ProxyHandler for CoreHandler {
                 _ => {}
             }
 
-            db_handle.send_message_with_timestamps(client.id.clone(), message, timestamps);
+            self.queue_message(&db_handle, &client, message, timestamps);
         }
     }
 
@@ -1571,6 +1639,7 @@ fn is_safe_database_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::proxy::OutgoingMessage;
 
     #[test]
     fn test_parse_project_id() {
@@ -2304,6 +2373,104 @@ mod tests {
                     !handler.client_databases.borrow().contains_key(&client.id),
                     "client connecting to a disabled project must be refused"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Everything queued for a client, as (message type, JSON or null).
+    async fn drain_outbox(
+        outbox: &glommio::channels::local_channel::LocalReceiver<OutgoingMessage>,
+    ) -> Vec<(u8, serde_json::Value)> {
+        let mut sent = Vec::new();
+        while let Some(Some(msg)) = futures::future::poll_immediate(outbox.recv()).await {
+            let json = serde_json::from_slice(&msg.data).unwrap_or_default();
+            sent.push((msg.msg_type, json));
+        }
+        sent
+    }
+
+    #[test]
+    fn test_a_full_inbox_loses_nothing_silently() {
+        use crate::transport::protocol::{protocol_id, server_msg};
+        glommio::LocalExecutorBuilder::new(glommio::Placement::Unbound)
+            .spawn(|| async {
+                let handler = make_test_handler();
+                let client = |id: u32, protocol: u8| {
+                    let (mut client, outbox) =
+                        VirtualClient::new_for_test_with_outbox(id, "p", "room");
+                    client.protocol = protocol;
+                    let client = Rc::new(client);
+                    (client, outbox)
+                };
+                let send = |client: &Rc<VirtualClient>, json: serde_json::Value| {
+                    handler.on_message(client.clone(), json.to_string().into_bytes(), None);
+                };
+                let set = |path: &str, id: &str| {
+                    serde_json::json!({"o": "s", "p": path, "v": 1, "r": id})
+                };
+                let on_disconnect = |path: &str| {
+                    serde_json::json!({"o": "od", "p": path, "a": "s", "v": 1, "r": "od"})
+                };
+
+                let (busy, busy_outbox) = client(1, 0);
+                let (leaver, _leaver_outbox) = client(2, 0);
+                let (rest, rest_outbox) = client(3, protocol_id::REST);
+                for c in [&busy, &leaver, &rest] {
+                    handler.on_connect(c.clone());
+                }
+                send(&busy, on_disconnect("/busy-left"));
+                send(&leaver, on_disconnect("/leaver-left"));
+
+                // The database's task hasn't run yet, so its inbox only fills up.
+                for i in 0..crate::db::INBOX_LIMIT {
+                    send(&busy, set("/count", &format!("w{}", i)));
+                    if busy.is_closed() {
+                        break;
+                    }
+                }
+                assert!(busy.is_closed(), "its write was neither queued nor answered");
+                let sent = drain_outbox(&busy_outbox).await;
+                assert_eq!(sent.last().unwrap().0, server_msg::CLOSE);
+
+                // From a dropped client nothing more is taken.
+                send(&busy, set("/after-the-gap", "late"));
+
+                // A REST request is answered.
+                send(&rest, set("/rest", "r1"));
+                let sent = drain_outbox(&rest_outbox).await;
+                assert_eq!(sent[0].1["n"], "r1");
+                assert_eq!(sent[0].1["e"], error::UNAVAILABLE);
+                assert!(!rest.is_closed());
+
+                // Leaving, joining and new auth or rules get in all the same.
+                let (joiner, joiner_outbox) = client(4, 0);
+                handler.on_connect(joiner.clone());
+                handler.on_disconnect(leaver.clone());
+                let handle = handler.databases.borrow().get("p/room").unwrap().clone();
+                handle.update_client_auth(joiner.id.clone(), None);
+                handle.update_evaluator(Some(crate::rules::Evaluator::new(
+                    crate::rules::parse_rules(&serde_json::json!({"rules": {
+                        ".read": true, "locked": {".write": "auth != null"}
+                    }}))
+                    .unwrap(),
+                )));
+
+                while handle.inbox.len() > 0 {
+                    glommio::timer::sleep(Duration::from_millis(5)).await;
+                }
+                send(&joiner, serde_json::json!({"o": "o", "p": "/", "r": "read"}));
+                send(&joiner, set("/locked", "w"));
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+                let sent = drain_outbox(&joiner_outbox).await;
+                let read = &sent.iter().find(|m| m.1["oc"] == "read").unwrap().1["ov"];
+                assert_eq!(
+                    read,
+                    &serde_json::json!({"busy-left": 1, "leaver-left": 1, "count": 1})
+                );
+                let refused = &sent.iter().find(|m| m.1["n"] == "w").unwrap().1;
+                assert_eq!(refused["e"], error::PERMISSION_DENIED);
             })
             .unwrap()
             .join()

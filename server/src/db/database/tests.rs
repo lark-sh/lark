@@ -4521,3 +4521,17 @@ fn test_wal_recovery_leaves_nothing_of_its_own_in_the_database() {
         );
     })
 }
+
+#[test]
+fn test_a_stopped_database_closes_its_clients() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.fatal_error = true;
+        let handle = db.handle();
+        let (conn, _messages) = MockConnection::new();
+        let closed = conn.closed.clone();
+        handle.add_client("c".to_string(), None, "conn1".to_string(), conn);
+        db.run().await;
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+    })
+}

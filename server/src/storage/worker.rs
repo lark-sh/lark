@@ -332,7 +332,7 @@ impl StorageWorker {
         };
         if inbox_sender.try_send(Box::new(compaction_msg)).is_err() {
             warn!(
-                "[StorageWorker] {}: Failed to send compaction_complete to database (inbox full)",
+                "[StorageWorker] {}: Failed to send compaction_complete to database (it has stopped)",
                 db_id
             );
         }

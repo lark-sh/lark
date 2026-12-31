@@ -990,10 +990,13 @@ pub struct DatabaseHandle {
 }
 
 impl DatabaseHandle {
-    /// Send a message to the database (non-blocking).
-    /// Returns true if sent, false if channel is full (should be rare with proper sizing).
-    pub fn send(&self, msg: InboxMessage) -> bool {
-        self.inbox.try_send(Box::new(msg)).is_ok()
+    /// Queue a message that must not be lost: a client joining or leaving, new
+    /// auth, new rules. These get in however full the inbox is, and in the order
+    /// they were sent relative to clients' own messages. Non-blocking.
+    fn send_control(&self, msg: InboxMessage) {
+        // Only fails once the database has stopped, and then nothing is left for
+        // the message to change.
+        let _ = self.inbox.try_send(Box::new(msg));
     }
 
     /// Add a client to the database.
@@ -1005,95 +1008,102 @@ impl DatabaseHandle {
         connection_id: String,
         conn: Arc<dyn ConnectionSender>,
     ) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             add_client: true,
             connection_id,
             conn: Some(conn),
             auth_info: auth,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
-    /// Send a protocol message from a client.
-    pub fn send_message(&self, client_id: String, message: ClientMessage) {
-        self.send_message_with_timestamps(client_id, message, None);
+    /// Send a protocol message from a client. See `send_message_with_timestamps`.
+    pub fn send_message(
+        &self,
+        client_id: String,
+        message: ClientMessage,
+    ) -> Result<(), Box<ClientMessage>> {
+        self.send_message_with_timestamps(client_id, message, None)
     }
 
     /// Send a protocol message from a client with latency tracking timestamps.
     /// Non-blocking.
+    ///
+    /// Gives the message back if INBOX_LIMIT messages are waiting already. The
+    /// caller must then answer it or drop the client.
     pub fn send_message_with_timestamps(
         &self,
         client_id: String,
         message: ClientMessage,
         mut timestamps: Option<crate::metrics::MessageTimestamps>,
-    ) {
+    ) -> Result<(), Box<ClientMessage>> {
+        if self.inbox.len() >= INBOX_LIMIT {
+            return Err(Box::new(message));
+        }
+
         // Stamp just before pushing to inbox
         if let Some(ref mut ts) = timestamps {
             ts.stamp_db_inbox_push();
         }
 
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             message: Some(message),
             timestamps,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
+        Ok(())
     }
 
     /// Notify that a client disconnected.
     /// Non-blocking.
     pub fn client_disconnected(&self, client_id: String) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             disconnect: true,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
     /// Force-evict all promoted paths (for testing eviction/re-promotion).
     pub fn force_evict_all(&self) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             force_evict_all: true,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
     /// Update a client's authentication state.
     /// Non-blocking.
     pub fn update_client_auth(&self, client_id: String, auth: Option<AuthInfo>) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             auth_update: auth,
             has_auth: true,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
     /// Hot-reload the rules evaluator (called on CONFIG_PUSH).
     /// `None` clears rules (fully open); `Some(e)` installs the new evaluator.
     /// Non-blocking.
     pub fn update_evaluator(&self, evaluator: Option<Evaluator>) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             has_evaluator_update: true,
             evaluator_update: evaluator,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 }
 
-/// Default inbox channel size - large enough to buffer burst traffic
-const INBOX_CHANNEL_SIZE: usize = 16384;
+/// How many messages can wait in a database's inbox before it takes no more
+/// from clients. Large enough to buffer burst traffic. The channel itself has no
+/// limit, so what must arrive always does (see `send_control`).
+pub(crate) const INBOX_LIMIT: usize = 16384;
 
-/// What a database's inbox carries. Boxed so the channel's slots are a pointer
-/// each: it reserves all INBOX_CHANNEL_SIZE of them up front, for every loaded
-/// database, and an unboxed InboxMessage would make that about 25 MB.
+/// What a database's inbox carries. Boxed so that the queue, which doesn't
+/// shrink after a burst, holds a pointer for each slot and not an InboxMessage.
 pub type Inbox = Box<InboxMessage>;
 
 /// How many of a connection's latest write request IDs are always tracked for

@@ -510,7 +510,9 @@ impl TestClient {
             .db_handle
             .as_ref()
             .ok_or("Not connected to a database")?;
-        db_handle.send_message(self.id.clone(), msg);
+        db_handle
+            .send_message(self.id.clone(), msg)
+            .expect("the database's inbox is full");
 
         // Wait for response with timeout
         let start = Instant::now();
@@ -785,7 +787,9 @@ impl TestClient {
         };
 
         let db_handle = self.db_handle.as_ref().expect("not connected");
-        db_handle.send_message(self.id.clone(), msg);
+        db_handle
+            .send_message(self.id.clone(), msg)
+            .expect("the database's inbox is full");
 
         Ok(())
     }
@@ -851,7 +855,9 @@ impl TestClient {
             .db_handle
             .as_ref()
             .ok_or("Not connected to a database")?;
-        db_handle.send_message(self.id.clone(), msg);
+        db_handle
+            .send_message(self.id.clone(), msg)
+            .expect("the database's inbox is full");
 
         Ok(())
     }
