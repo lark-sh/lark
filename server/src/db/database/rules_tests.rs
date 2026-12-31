@@ -339,6 +339,41 @@ fn a_condition_needs_read_permission_on_its_path() {
     })
 }
 
+/// Conditions on the same path share what was read for the first one.
+#[test]
+fn repeated_conditions_each_decide() {
+    block_on(async {
+        let data = json!({"a": {"n": 1}});
+        let value = |v: Value| json!({"o": "c", "p": "/a", "v": v});
+        let hash = |v: Value| json!({"o": "c", "p": "/a", "h": compute_value_hash(&v)});
+        let empty = |p: &str| json!({"o": "c", "p": p});
+        let (right, wrong) = (json!({"n": 1}), json!({"n": 2}));
+        for (ops, holds) in [
+            (json!([value(right.clone()), value(right.clone())]), true),
+            (json!([value(right.clone()), hash(right.clone())]), true),
+            (json!([hash(right.clone()), value(right.clone())]), true),
+            (json!([value(right.clone()), value(wrong.clone())]), false),
+            (json!([value(right.clone()), hash(wrong.clone())]), false),
+            (json!([hash(right.clone()), hash(wrong.clone())]), false),
+            (json!([hash(right.clone()), value(wrong.clone())]), false),
+            (json!([value(right.clone()), empty("/a")]), false),
+            (json!([empty("/a")]), false),
+            (
+                json!([empty("/b"), empty("/b"), value(right.clone())]),
+                true,
+            ),
+        ] {
+            for mut f in [
+                Fixture::new(json!({".read": true}), data.clone()),
+                Fixture::on_blob(json!({".read": true}), data.clone()).await,
+            ] {
+                let expected = if holds { OK } else { "condition_failed" };
+                assert_eq!(f.tx(ops.clone()).await, expected, "{ops}");
+            }
+        }
+    })
+}
+
 #[test]
 fn a_negative_query_limit_is_refused() {
     block_on(async {
