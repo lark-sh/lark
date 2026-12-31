@@ -534,6 +534,66 @@ fn test_on_disconnect_caps_per_client() {
     })
 }
 
+#[test]
+fn test_events_escape_quotes_and_backslashes_in_paths() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                ".read": true, ".write": true, "live": {".volatile": true}
+            }}))
+            .unwrap(),
+        );
+        let (conn, messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let (writer_conn, _writer_messages) = MockConnection::new();
+        db.add_client_internal("writer", None, "conn2", writer_conn);
+
+        let key = r#"a","p":"b\c"#;
+        for (base, tagged) in [("room", false), ("list", true), ("live", false)] {
+            let path = format!("/{}/{}", base, key);
+            let mut subscribe = ClientMessage {
+                op: "sb".to_string(),
+                path: Some(path.clone()),
+                request_id: Some("s".to_string()),
+                ..Default::default()
+            };
+            if tagged {
+                subscribe.order_by = Some("key".to_string());
+                subscribe.limit_to_last = Some(5);
+                subscribe.tag = Some(9);
+            }
+            let refused = db.handle_subscribe("client1", &subscribe).await;
+            assert!(refused.is_none_or(|r| r.nack.is_none()), "{}", path);
+            messages.lock().unwrap().clear();
+
+            let write = ClientMessage {
+                op: "s".to_string(),
+                path: Some(format!("{}/{}", path, key)),
+                value: Some(json!("hi")),
+                request_id: Some(format!("write-{}", base)),
+                ..Default::default()
+            };
+            let resp = db.handle_set("writer", &write).await.expect("resp");
+            assert!(resp.nack.is_none(), "{:?}", resp);
+            db.flush_volatile_fast();
+            db.flush_volatile_slow();
+
+            let sent = messages.lock().unwrap().clone();
+            assert!(!sent.is_empty(), "no event for {}", path);
+            for bytes in sent {
+                let event: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|e| panic!("{}: {}", e, String::from_utf8_lossy(&bytes)));
+                assert_eq!(event["sp"], json!(path));
+                let named = event["p"] == json!(format!("/{}", key))
+                    || event["v"].get(format!("/{}", key)).is_some()
+                    || event["v"].get(key).is_some();
+                assert!(named, "the key is missing from {}", event);
+            }
+        }
+    })
+}
+
 /// Build a non-admin authenticated identity with the given uid.
 fn authed(uid: &str) -> AuthInfo {
     AuthInfo {

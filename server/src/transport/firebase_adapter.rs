@@ -16,7 +16,7 @@
 //! - Path transformation for path-based routing
 //! - Swallowing JoinAck (Firebase hello already sent by proxy)
 
-use crate::protocol::ClientMessage;
+use crate::protocol::{ClientMessage, push_json_escaped};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -1318,7 +1318,7 @@ pub fn encode_firebase_event(
     buf.extend_from_slice(b"{\"t\":\"d\",\"d\":{\"a\":\"");
     buf.extend_from_slice(action.as_bytes());
     buf.extend_from_slice(b"\",\"b\":{\"p\":\"");
-    buf.extend_from_slice(full_path.as_bytes());
+    push_json_escaped(&mut buf, full_path);
     buf.extend_from_slice(b"\",\"d\":");
     buf.extend_from_slice(value_bytes);
 
@@ -2336,6 +2336,21 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&result).unwrap();
         // Empty path after stripping leading slash
         assert_eq!(parsed["d"]["b"]["p"], "");
+    }
+
+    #[test]
+    fn test_encode_firebase_event_escapes_the_path() {
+        let key = r#"a","p":"victim\x"#;
+        for tag in [None, Some(4)] {
+            let frame = encode_firebase_event("put", "/room", &format!("/{}", key), b"999", tag);
+            let parsed: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(parsed["d"]["b"]["p"], json!(format!("room/{}", key)));
+            assert_eq!(parsed["d"]["b"]["d"], json!(999));
+        }
+        let base = encode_firebase_event("put", "/room", &format!("/{}", key), b"999", None);
+        let parsed: Value = serde_json::from_slice(&insert_firebase_tag(&base, 4)).unwrap();
+        assert_eq!(parsed["d"]["b"]["p"], json!(format!("room/{}", key)));
+        assert_eq!(parsed["d"]["b"]["t"], json!(4));
     }
 
     #[test]
