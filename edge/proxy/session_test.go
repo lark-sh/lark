@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -339,8 +340,8 @@ func TestCloseRacingWithConnect(t *testing.T) {
 			for i := 0; i < 500; i++ {
 				c, _ := connectClient(t, s, ProtocolLark)
 				c.OnMessage(larkRead, true)
-				for spin := rng.Intn(3000); spin > 0; spin-- {
-					c.State()
+				for until := time.Now().Add(time.Duration(rng.Intn(200)) * time.Microsecond); time.Now().Before(until); {
+					runtime.Gosched()
 				}
 				c.Close()
 			}
@@ -559,5 +560,32 @@ func TestClosedClientStaysClosed(t *testing.T) {
 	c.SetState(StateForwarding)
 	if c.State() != StateClosing {
 		t.Errorf("state after close: got %v, want StateClosing", c.State())
+	}
+}
+
+// Messages for a client that just left can still arrive, so its ID isn't given
+// to the next one right away.
+func TestClientIDRestsBeforeReuse(t *testing.T) {
+	s := &Server{idRest: clientIDRest}
+	first, second := s.allocateClientID(), s.allocateClientID()
+	s.releaseClientID(first)
+	s.releaseClientID(second)
+	if id := s.allocateClientID(); id == first || id == second {
+		t.Fatalf("got ID %d back right after it was freed", id)
+	}
+
+	// The one free the longest goes first, once it has rested.
+	s.freeIDs[0].since = time.Now().Add(-clientIDRest)
+	if id := s.allocateClientID(); id != first {
+		t.Errorf("got ID %d, want %d, which has rested", id, first)
+	}
+
+	// With no unused IDs left, one that hasn't rested is better than none.
+	s.nextID.Store(MaxClientID)
+	if id := s.allocateClientID(); id != second {
+		t.Errorf("got ID %d, want %d, the last one free", id, second)
+	}
+	if id := s.allocateClientID(); id != 0 {
+		t.Errorf("got ID %d with every ID in use, want 0", id)
 	}
 }

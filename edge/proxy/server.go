@@ -88,8 +88,9 @@ type Server struct {
 	// ClientConn.Deliver/popOutbox/Close; read by OutboxStats.
 	outboxBytesTotal atomic.Int64
 	nextID           atomic.Uint32
-	freeIDs          []uint32 // recycled client IDs
+	freeIDs          []freeID // recycled client IDs, longest free first
 	freeIDsMu        sync.Mutex
+	idRest           time.Duration // clientIDRest; zero in tests that need an ID back at once
 
 	// Connection metrics (for proxy_metrics emission)
 	wsConnections  atomic.Int32 // WebSocket connections
@@ -233,6 +234,8 @@ func New(cfg *config.Config, database db.Store, pool *backend.Pool, apiHandler h
 	authValidator := auth.NewMultiValidator(nil)
 
 	s := &Server{
+		idRest: clientIDRest,
+
 		config:        cfg,
 		db:            database,
 		pool:          pool,
@@ -608,25 +611,40 @@ func (s *Server) Shutdown() {
 // MaxClientID is the maximum client ID per proxy (16-bit range for backend optimization)
 const MaxClientID = 65535
 
-// allocateClientID returns a unique client ID, recycling freed IDs when possible.
-// Returns 0 if no IDs are available (too many concurrent connections).
-func (s *Server) allocateClientID() uint32 {
-	// First try the free list (recycled IDs from disconnected clients)
-	s.freeIDsMu.Lock()
-	if len(s.freeIDs) > 0 {
-		id := s.freeIDs[len(s.freeIDs)-1]
-		s.freeIDs = s.freeIDs[:len(s.freeIDs)-1]
-		s.freeIDsMu.Unlock()
-		return id
-	}
-	s.freeIDsMu.Unlock()
+// clientIDRest is how long a freed client ID goes unused. The edge and the
+// server tell clients apart only by ID, so messages still on their way to or
+// from the old client would otherwise reach a new one with the same ID.
+const clientIDRest = 30 * time.Second
 
-	// No free IDs, allocate new one
-	id := s.nextID.Add(1)
-	if id > MaxClientID {
-		// Exhausted ID space - too many concurrent connections
-		return 0
+type freeID struct {
+	id    uint32
+	since time.Time
+}
+
+// allocateClientID returns a unique client ID, or 0 if they are all in use. It
+// recycles one that has been free for idRest, or sooner if there are no
+// unused ones left.
+func (s *Server) allocateClientID() uint32 {
+	s.freeIDsMu.Lock()
+	defer s.freeIDsMu.Unlock()
+
+	if len(s.freeIDs) > 0 && time.Since(s.freeIDs[0].since) >= s.idRest {
+		return s.takeFreeIDLocked()
 	}
+	if s.nextID.Load() < MaxClientID {
+		return s.nextID.Add(1)
+	}
+	if len(s.freeIDs) > 0 {
+		return s.takeFreeIDLocked()
+	}
+	return 0
+}
+
+// takeFreeIDLocked takes the ID that has been free the longest. Caller holds
+// freeIDsMu.
+func (s *Server) takeFreeIDLocked() uint32 {
+	id := s.freeIDs[0].id
+	s.freeIDs = s.freeIDs[1:]
 	return id
 }
 
@@ -669,7 +687,7 @@ func (s *Server) unregisterClient(client *ClientConn) {
 // sessions by this ID, so it must not be called while one may still be open.
 func (s *Server) releaseClientID(id uint32) {
 	s.freeIDsMu.Lock()
-	s.freeIDs = append(s.freeIDs, id)
+	s.freeIDs = append(s.freeIDs, freeID{id: id, since: time.Now()})
 	s.freeIDsMu.Unlock()
 }
 
