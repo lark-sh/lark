@@ -1,7 +1,7 @@
 // Package rulecheck reports whether lark-server will accept a project's
 // rules, so that broken rules can be refused when they're saved.
 //
-// It follows the server's parser: JSON5 (json5.go), then the structure of the
+// It follows the server's parser: JSON5 (edge/rules), then the structure of the
 // rules tree (this file, server/src/rules/parser.rs), then the syntax of each
 // expression (expr.go, server/src/rules/expr). It evaluates nothing.
 package rulecheck
@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/lark-sh/lark/edge/rules"
 )
 
 // Check returns an error describing the first problem in rulesJSON, or nil if
@@ -20,7 +22,7 @@ func Check(rulesJSON string) error {
 	if src == "" {
 		return nil
 	}
-	value, err := parseJSON5(src)
+	value, err := rules.ParseJSON5(src)
 	if err != nil {
 		return err
 	}

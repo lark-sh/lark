@@ -1,4 +1,4 @@
-package rulecheck
+package rules
 
 import (
 	"errors"
@@ -20,9 +20,9 @@ const eof rune = -1
 // never needed.
 type number struct{}
 
-// parseJSON5 parses a JSON5 document into nil, bool, number, string, []any
+// ParseJSON5 parses a JSON5 document, the format lark-server reads rules in, into nil, bool, number, string, []any
 // and map[string]any. A repeated key keeps its last value.
-func parseJSON5(src string) (any, error) {
+func ParseJSON5(src string) (any, error) {
 	p := &json5Parser{src: src}
 	value, err := p.value(0)
 	if err != nil {
