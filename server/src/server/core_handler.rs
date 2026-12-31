@@ -1530,10 +1530,12 @@ impl ConnectionSender for VirtualClientSender {
 // =============================================================================
 
 /// Convert ProxyAuthInfo to database AuthInfo.
-/// Returns None only for truly anonymous users (provider == "anonymous").
+/// Returns None only for a client with no token, which the edge sends as
+/// provider "anonymous" with an empty uid. A user signed in anonymously has a
+/// verified token and a uid under the same provider, and is authenticated.
 /// Firebase Legacy Tokens may have empty uid but are still authenticated.
 fn convert_auth(proxy_auth: &ProxyAuthInfo) -> Option<DbAuthInfo> {
-    if proxy_auth.provider == "anonymous" {
+    if proxy_auth.provider == "anonymous" && proxy_auth.uid.is_empty() {
         return None;
     }
 
@@ -1608,6 +1610,21 @@ mod tests {
         };
 
         assert!(convert_auth(&proxy_auth).is_none());
+    }
+
+    #[test]
+    fn test_convert_auth_signed_in_anonymously() {
+        let proxy_auth = ProxyAuthInfo {
+            uid: "guest-1".to_string(),
+            provider: "anonymous".to_string(),
+            claims: HashMap::new(),
+            is_admin: false,
+        };
+
+        let db_auth = convert_auth(&proxy_auth).expect("a uid means the user is signed in");
+        assert_eq!(db_auth.uid, "guest-1");
+        assert_eq!(db_auth.provider, "anonymous");
+        assert!(!db_auth.is_admin);
     }
 
     #[test]

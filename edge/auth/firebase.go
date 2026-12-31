@@ -32,12 +32,9 @@ var (
 // FirebaseClaims represents the claims in a Firebase ID token.
 type FirebaseClaims struct {
 	jwt.RegisteredClaims
-	AuthTime int64        `json:"auth_time"`         // Time of authentication
-	Firebase FirebaseInfo `json:"firebase"`          // Firebase-specific info
-	UID      string       `json:"user_id"`           // User ID (also in sub)
-	Email    string       `json:"email,omitempty"`   // User's email
-	Name     string       `json:"name,omitempty"`    // User's display name
-	Picture  string       `json:"picture,omitempty"` // User's profile picture URL
+	AuthTime int64        `json:"auth_time"` // Time of authentication
+	Firebase FirebaseInfo `json:"firebase"`  // Firebase-specific info
+	UID      string       `json:"user_id"`   // User ID (also in sub)
 }
 
 // FirebaseInfo contains Firebase-specific authentication info.
@@ -195,34 +192,13 @@ func (v *FirebaseValidator) ValidateForProjectID(tokenString string, expectedPro
 		UID:       uid,
 		Provider:  claims.Firebase.SignInProvider,
 		ProjectID: projectIDFromIssuer,
-		Token:     findRootClaims(rawClaims),
-	}
-
-	if claims.Firebase.SignInProvider != "" {
-		info.Token["sign_in_provider"] = claims.Firebase.SignInProvider
-	}
-	if len(claims.Firebase.Identities) > 0 {
-		info.Token["identities"] = claims.Firebase.Identities
-	}
-	if claims.Firebase.Tenant != "" {
-		info.Token["tenant"] = claims.Firebase.Tenant
-	}
-	if claims.Email != "" {
-		info.Token["email"] = claims.Email
-	}
-	if claims.Name != "" {
-		info.Token["name"] = claims.Name
-	}
-	if claims.Picture != "" {
-		info.Token["picture"] = claims.Picture
+		Token:     idTokenClaims(rawClaims, claims.Firebase),
 	}
 
 	return info, nil
 }
 
 // Validate validates a Firebase ID token and returns auth info.
-// For Firebase ID Tokens, custom claims appear at the ROOT level of the JWT payload
-// (not nested in a "claims" object). This function extracts them using findRootClaims().
 func (v *FirebaseValidator) Validate(tokenString string) (*Info, error) {
 	if tokenString == "" {
 		return nil, ErrNoToken
@@ -305,21 +281,12 @@ func (v *FirebaseValidator) Validate(tokenString string) (*Info, error) {
 		return nil, fmt.Errorf("%w: missing uid", ErrInvalidClaims)
 	}
 
-	// Build auth info with custom claims extracted from root level
-	// Custom claims in Firebase ID Tokens are at the root, not in a nested "claims" object
+	// Build auth info
 	info := &Info{
 		UID:       uid,
 		Provider:  claims.Firebase.SignInProvider,
 		ProjectID: projectIDFromIssuer,
-		Token:     findRootClaims(rawClaims),
-	}
-
-	// Add Firebase-specific info to token map (these are useful in rules)
-	if claims.Firebase.SignInProvider != "" {
-		info.Token["sign_in_provider"] = claims.Firebase.SignInProvider
-	}
-	if len(claims.Firebase.Identities) > 0 {
-		info.Token["identities"] = claims.Firebase.Identities
+		Token:     idTokenClaims(rawClaims, claims.Firebase),
 	}
 
 	// Default provider if not set
