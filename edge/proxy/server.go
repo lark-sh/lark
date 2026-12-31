@@ -183,13 +183,11 @@ func (n *clientNotifier) OnDatabaseUnloaded(serverID, projectID, databaseID stri
 
 	n.server.clients.Range(func(key, value interface{}) bool {
 		client := value.(*ClientConn)
-		// Match clients that are:
-		// 1. Connected to this project/database
-		// 2. Using this specific backend (serverID)
-		if client.projectID == projectID &&
-			client.databaseID == databaseID &&
-			client.backend != nil &&
-			client.backend.ServerID == serverID {
+		// Match clients that are using this specific backend (serverID) and
+		// are connected to this project/database.
+		if client.serverID() == serverID &&
+			client.projectID == projectID &&
+			client.databaseID == databaseID {
 			toClose = append(toClose, client)
 		}
 		return true
@@ -211,7 +209,7 @@ func (n *clientNotifier) OnBackendDisconnected(serverID string) {
 	n.server.clients.Range(func(key, value interface{}) bool {
 		client := value.(*ClientConn)
 		// Match clients using this backend
-		if client.backend != nil && client.backend.ServerID == serverID {
+		if client.serverID() == serverID {
 			toClose = append(toClose, client)
 		}
 		return true
@@ -649,7 +647,8 @@ func (s *Server) registerClient(client *ClientConn) {
 	}
 }
 
-// unregisterClient removes a client from the tracking map and recycles its ID
+// unregisterClient removes a client from the tracking map. Its ID stays taken
+// until releaseClientID.
 func (s *Server) unregisterClient(client *ClientConn) {
 	s.clients.Delete(client.id)
 
@@ -664,10 +663,13 @@ func (s *Server) unregisterClient(client *ClientConn) {
 	case *SSETransport:
 		s.sseConnections.Add(-1)
 	}
+}
 
-	// Return ID to free list for reuse
+// releaseClientID makes an ID available to new clients. The server identifies
+// sessions by this ID, so it must not be called while one may still be open.
+func (s *Server) releaseClientID(id uint32) {
 	s.freeIDsMu.Lock()
-	s.freeIDs = append(s.freeIDs, client.id)
+	s.freeIDs = append(s.freeIDs, id)
 	s.freeIDsMu.Unlock()
 }
 

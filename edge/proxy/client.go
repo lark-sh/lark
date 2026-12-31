@@ -181,26 +181,28 @@ type ClientConn struct {
 
 	// Routing info (set after routing complete)
 	databaseID string
-	backend    *backend.Backend
+	backend    atomic.Pointer[backend.Backend] // nil until CONNECT is sent; set under closeMu
 
-	// Auth state
-	authToken string     // Pending token (extracted before routing complete)
-	authInfo  *auth.Info // Validated auth info (after routing complete)
+	// Validated auth info
+	authInfo *auth.Info
 
-	// Async auth handler state. The read loop spawns handleAuthMessage, and
-	// startRouting waits on it, so these are touched from several goroutines.
+	// Async auth handler state. The read loop queues auth messages for the
+	// handleAuthMessages goroutine, and startRouting waits on it, so these are
+	// touched from several goroutines.
 	authMu         sync.Mutex
+	authQueue      [][]byte      // Auth messages still to handle, oldest first
 	authAnswered   string        // Request ID of the last auth answered before routing (to answer each once)
-	authProcessing bool          // True while a handleAuthMessage goroutine is running
-	authDone       chan struct{} // Closed when the most recent auth handler completes
+	authProcessing bool          // True while a handleAuthMessages goroutine is running
+	authDone       chan struct{} // Closed when that goroutine has handled everything queued
 
 	// Lark protocol state
 	joinRequestID string // Request ID from join message (to send JoinAck)
 	connectionID  string // Kept across reconnects, for write deduplication
 
 	// Message buffer (before routing is complete)
-	bufferMu sync.Mutex
-	buffer   [][]byte
+	bufferMu    sync.Mutex
+	buffer      [][]byte
+	routingFrom int // How many buffered messages were looked at before routing started
 
 	// A Firebase message being reassembled before routing: the frames still to
 	// come, those received and their total size. Read goroutine only.
@@ -348,9 +350,24 @@ func (c *ClientConn) State() ClientState {
 	return ClientState(c.state.Load())
 }
 
-// SetState sets the state
+// SetState sets the state. StateClosing is final: once a client is closing,
+// later calls do nothing.
 func (c *ClientConn) SetState(state ClientState) {
-	c.state.Store(int32(state))
+	for {
+		current := c.state.Load()
+		if ClientState(current) == StateClosing || c.state.CompareAndSwap(current, int32(state)) {
+			return
+		}
+	}
+}
+
+// serverID returns the ID of the server this client is connected to, or ""
+// if it isn't connected to one.
+func (c *ClientConn) serverID() string {
+	if be := c.backend.Load(); be != nil {
+		return be.ServerID
+	}
+	return ""
 }
 
 // outboxLimits returns the byte cap and the WARN threshold for this client.
@@ -534,17 +551,13 @@ func (c *ClientConn) Kick(reason string, kvs ...interface{}) {
 
 	queued, peak := c.OutboxBytes()
 	maxBytes, _ := c.outboxLimits()
-	serverID := ""
-	if c.backend != nil {
-		serverID = c.backend.ServerID
-	}
 	args := []interface{}{
 		"reason", reason,
 		"client_id", c.id,
 		"protocol", c.protocolName(),
 		"project", c.projectID,
 		"database", c.databaseID,
-		"server", serverID,
+		"server", c.serverID(),
 		"outbox_bytes", queued,
 		"outbox_peak_bytes", peak,
 		"outbox_max_bytes", maxBytes,
@@ -619,20 +632,34 @@ func (c *ClientConn) OnMessage(data []byte, reliable bool) {
 	case StateRouting:
 		// Buffer messages while routing
 		c.bufferMu.Lock()
-		c.buffer = append(c.buffer, data)
+		if c.State() == StateRouting {
+			c.buffer = append(c.buffer, data)
+			c.bufferMu.Unlock()
+			return
+		}
 		c.bufferMu.Unlock()
+		// Routing finished in the meantime.
+		c.OnMessage(data, reliable)
 
 	case StateForwarding:
-		// Forward ALL messages to backend
-		c.forwardToBackend(data)
-
-		// Additionally handle auth messages locally (to send response to client)
-		if c.isAuthMessage(data) {
-			c.handleLateAuth(data)
-		}
+		c.forwardMessage(data, true)
 
 	case StateClosing:
 		// Ignore
+	}
+}
+
+// forwardMessage sends a message to the backend. With handleAuth, an auth
+// message is also handled here: the edge validates it and answers the client.
+func (c *ClientConn) forwardMessage(data []byte, handleAuth bool) {
+	action := c.authAction(data)
+	// The server has no use for Firebase's unauth, only for the AUTH_CHANGED
+	// that handleLateAuth sends.
+	if action != "unauth" {
+		c.forwardToBackend(data)
+	}
+	if handleAuth && action != "" {
+		c.handleLateAuth(data)
 	}
 }
 
@@ -671,7 +698,7 @@ func (c *ClientConn) handleLarkMessage(data []byte) {
 	case "au", "ua":
 		// AUTH / UNAUTH message - validate and send AuthAck. UNAUTH carries no
 		// token, so it authenticates as anonymous.
-		c.handleLarkAuthMessage(msg, data)
+		c.startAuth(data)
 
 	default:
 		// Any other message - this is a "real" message, start routing now
@@ -734,38 +761,44 @@ func (c *ClientConn) handleLarkJoinMessage(msg map[string]interface{}) {
 	go c.sendLarkJoinAckAsync()
 }
 
-// handleLarkAuthMessage processes an AUTH message - validates and sends AuthAck
-func (c *ClientConn) handleLarkAuthMessage(msg map[string]interface{}, data []byte) {
-	// Extract token and request ID
-	token, _ := msg["t"].(string)
-	c.authToken = token
-
-	// Validate and send response (async - waits for project config)
-	c.startAuth(data)
-}
-
-// startAuth spawns the async auth handler for an AUTH message; routing waits
-// for it to finish. If a handler is already in flight the message is dropped:
-// the in-flight handler reads c.authToken after the project config arrives, so
-// it picks up the newer token anyway, and only one auth response is sent per
-// connection before routing completes. Spawning a second handler would race
-// on authDone (both would close the same channel and panic the process).
+// startAuth queues an auth message that arrived before routing. They are
+// handled one at a time in the order they came, each with its own token and its
+// own answer; routing waits for all of them, so the last one decides who the
+// client connects as.
 func (c *ClientConn) startAuth(data []byte) {
 	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.authQueue = append(c.authQueue, data)
 	if c.authProcessing {
-		c.authMu.Unlock()
-		logger.Debug("Auth already in progress, ignoring duplicate auth message", "client_id", c.id)
 		return
 	}
-	done := make(chan struct{})
 	c.authProcessing = true
-	c.authDone = done
-	c.authMu.Unlock()
-
-	go c.handleAuthMessage(data, done)
+	c.authDone = make(chan struct{})
+	go c.handleAuthMessages(c.authDone)
 }
 
-// waitForAuth blocks until any in-flight auth handler has completed.
+// handleAuthMessages handles queued auth messages until there are none left,
+// then closes done.
+func (c *ClientConn) handleAuthMessages(done chan struct{}) {
+	defer close(done)
+	for {
+		c.authMu.Lock()
+		if len(c.authQueue) == 0 || c.State() == StateClosing {
+			c.authQueue = nil
+			c.authProcessing = false
+			c.authMu.Unlock()
+			return
+		}
+		data := c.authQueue[0]
+		c.authQueue[0] = nil
+		c.authQueue = c.authQueue[1:]
+		c.authMu.Unlock()
+
+		c.handleAuthMessage(data)
+	}
+}
+
+// waitForAuth blocks until every queued auth message has been handled.
 func (c *ClientConn) waitForAuth() {
 	c.authMu.Lock()
 	done := c.authDone
@@ -926,15 +959,9 @@ func (c *ClientConn) peekFirebaseMessage(data []byte) {
 		r, _ := d["r"].(float64) // Request ID
 
 		switch a {
-		case "auth", "gauth":
-			// Auth message - extract token from "cred" field
-			// Firebase auth format: {"t":"d","d":{"r":1,"a":"auth","b":{"cred":"<token>"}}}
-			if b, ok := d["b"].(map[string]interface{}); ok {
-				if cred, ok := b["cred"].(string); ok && cred != "" {
-					c.authToken = cred
-				}
-			}
-			// Validate and send response (async - waits for project config)
+		case "auth", "gauth", "unauth":
+			// Validate and send response (async - waits for project config).
+			// UNAUTH carries no token, so it authenticates as anonymous.
 			c.startAuth(data)
 
 		case "s":
@@ -995,7 +1022,11 @@ func (c *ClientConn) startRouting() {
 		return
 	}
 
+	// Messages buffered from here on haven't been looked at yet.
+	c.bufferMu.Lock()
+	c.routingFrom = len(c.buffer)
 	c.SetState(StateRouting)
+	c.bufferMu.Unlock()
 
 	go func() {
 		// Wait for any pending auth to complete first
@@ -1009,9 +1040,6 @@ func (c *ClientConn) startRouting() {
 			return
 		}
 
-		// Store project config
-		c.projectConfig = project
-
 		// Build auth payload from current state
 		// If auth was processed, c.authInfo will be set
 		// If no auth, use anonymous
@@ -1024,11 +1052,7 @@ func (c *ClientConn) startRouting() {
 				IsTrueAdmin: c.authInfo.IsTrueAdmin,
 			}
 		} else {
-			authPayload = &backend.AuthPayload{
-				UID:      "",
-				Provider: "anonymous",
-				Claims:   make(map[string]any),
-			}
+			authPayload = anonymousAuth()
 		}
 
 		// Continue with routing
@@ -1102,8 +1126,6 @@ func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *b
 		return
 	}
 
-	c.backend = be
-
 	// Encode auth payload
 	authBytes, err := backend.EncodeAuthPayload(authPayload)
 	if err != nil {
@@ -1127,7 +1149,11 @@ func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *b
 		return
 	}
 
-	err = be.SendConnect(c.id, c.projectID, c.databaseID, connectPayload)
+	err = c.connectBackend(be, connectPayload)
+	if errors.Is(err, errClientClosed) {
+		logger.Debug("Client closed while routing", "client_id", c.id)
+		return
+	}
 	if err != nil {
 		logger.Error("Failed to send CONNECT", "client_id", c.id, "server", be.ServerID, "error", err)
 		c.sendError("backend error")
@@ -1140,49 +1166,109 @@ func (c *ClientConn) startRoutingWithProject(project *db.Project, authPayload *b
 	coreID := backend.CoreForDatabase(fullPath, be.NrCores())
 	logger.Debug("Sent CONNECT to backend", "client_id", c.id, "server", be.ServerID, "core", coreID, "database", c.databaseID)
 
-	// Flush buffered messages (including join/auth - backend needs them, just won't send responses)
-	c.bufferMu.Lock()
-	buffered := c.buffer
-	c.buffer = nil
-	c.bufferMu.Unlock()
-
-	if len(buffered) > 0 {
-		logger.Debug("Flushing buffered messages", "client_id", c.id, "count", len(buffered))
-	}
-
-	for _, msg := range buffered {
-		// Forward to backend
-		be.SendMessage(&backend.Message{
-			Type:     backend.MsgTypeData,
-			ClientID: c.id,
-			Payload:  msg,
-		})
-	}
-
-	// Now in forwarding mode
-	c.SetState(StateForwarding)
+	c.flushBuffer()
 	logger.Debug("Client now forwarding", "client_id", c.id, "server", be.ServerID)
+}
+
+var errClientClosed = errors.New("client closed")
+
+// connectBackend opens this client's session on be. Close marks the client
+// closed under the same lock, so if the client closes during routing, either
+// CONNECT is never sent or Close sends the DISCONNECT that follows it.
+func (c *ClientConn) connectBackend(be *backend.Backend, connectPayload []byte) error {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closed {
+		return errClientClosed
+	}
+
+	// Set before sending, so that be closing in the meantime finds this client.
+	c.backend.Store(be)
+	if err := be.SendConnect(c.id, c.projectID, c.databaseID, connectPayload); err != nil {
+		c.backend.Store(nil)
+		return err
+	}
+	return nil
+}
+
+// flushBuffer forwards what was buffered before the client was connected to its
+// backend (including join/auth - backend needs them, just won't send responses)
+// and switches to forwarding. It holds bufferMu throughout, so a message that
+// arrives meanwhile is sent after the buffered ones.
+func (c *ClientConn) flushBuffer() {
+	c.bufferMu.Lock()
+	defer c.bufferMu.Unlock()
+
+	if len(c.buffer) > 0 {
+		logger.Debug("Flushing buffered messages", "client_id", c.id, "count", len(c.buffer))
+	}
+	for i, msg := range c.buffer {
+		// Auth from before routing started is already in the CONNECT.
+		c.forwardMessage(msg, i >= c.routingFrom)
+	}
+	c.buffer = nil
+
+	c.SetState(StateForwarding)
+}
+
+// authRequest is what the edge needs from an auth message.
+type authRequest struct {
+	token      string // Empty to sign out
+	larkID     string // Request ID, for a Lark client
+	firebaseID int    // Request ID, for a Firebase client
+}
+
+// parseAuthRequest reads an auth or unauth message:
+//
+//	Lark:     {"o": "au", "t": "<token>", "r": "<requestId>"}, {"o": "ua", "r": "<requestId>"}
+//	Firebase: {"t": "d", "d": {"r": 1, "a": "auth", "b": {"cred": "<token>"}}}, or "a": "unauth" and no cred
+func (c *ClientConn) parseAuthRequest(data []byte) (authRequest, error) {
+	var req authRequest
+	var msg map[string]interface{}
+	if err := sonic.Unmarshal(data, &msg); err != nil {
+		return req, err
+	}
+	if c.protocol == ProtocolLark {
+		if msg["o"] != "ua" {
+			req.token, _ = msg["t"].(string)
+		}
+		req.larkID, _ = msg["r"].(string)
+		return req, nil
+	}
+	d, _ := msg["d"].(map[string]interface{})
+	if r, ok := d["r"].(float64); ok {
+		req.firebaseID = int(r)
+	}
+	if b, ok := d["b"].(map[string]interface{}); ok && d["a"] != "unauth" {
+		req.token, _ = b["cred"].(string)
+	}
+	return req, nil
+}
+
+// anonymousAuth is the auth of a client that hasn't signed in.
+func anonymousAuth() *backend.AuthPayload {
+	return &backend.AuthPayload{
+		UID:      "",
+		Provider: "anonymous",
+		Claims:   make(map[string]any),
+	}
 }
 
 // validateAuth validates the client's auth token and returns an AuthPayload
 // If no token, returns anonymous auth with nil error
 // If token provided but validation fails, returns nil payload with error
-func (c *ClientConn) validateAuth(project *db.Project) (*backend.AuthPayload, error) {
+func (c *ClientConn) validateAuth(project *db.Project, token string) (*backend.AuthPayload, error) {
 	// If no token, return anonymous. Clear any earlier auth too: routing
 	// connects with c.authInfo, so a sign-out before routing must not leave
 	// the previous user's in place.
-	if c.authToken == "" {
+	if token == "" {
 		c.authInfo = nil
-		return &backend.AuthPayload{
-			UID:      "",
-			Provider: "anonymous",
-			Claims:   make(map[string]any),
-		}, nil
+		return anonymousAuth(), nil
 	}
 
 	// Validate token using project config
 	info, err := c.server.authValidator.ValidateForProject(
-		c.authToken,
+		token,
 		project.SecretKey,
 		project.AdminSecretKey,
 		project.FirebaseProjectID,
@@ -1214,9 +1300,6 @@ func (c *ClientConn) sendLarkJoinAckAsync() {
 		return
 	}
 
-	// Store project config for auth validation
-	c.projectConfig = project
-
 	// Send JoinAck with volatile paths
 	c.sendLarkJoinAck(project)
 }
@@ -1240,104 +1323,85 @@ func (c *ClientConn) sendLarkJoinAck(project *db.Project) {
 }
 
 // handleAuthMessage is the unified auth handler for both Lark and Firebase.
-// Waits for project config, validates token, sends response, signals completion.
-// done is the channel this handler owns; it is closed exactly once on exit.
-func (c *ClientConn) handleAuthMessage(data []byte, done chan struct{}) {
-	// Ensure we signal completion when done
-	defer func() {
-		c.authMu.Lock()
-		c.authProcessing = false
-		c.authMu.Unlock()
-		close(done)
-	}()
+// Waits for project config, validates token, sends response.
+func (c *ClientConn) handleAuthMessage(data []byte) {
+	req, _ := c.parseAuthRequest(data) // Already parsed once to get here
+	answerID := req.larkID
+	if c.protocol == ProtocolFirebase {
+		answerID = strconv.Itoa(req.firebaseID)
+	}
 
 	// Wait for project config
 	project, err := c.waitForProjectConfig()
 	if err != nil {
-		if c.protocol == ProtocolFirebase {
-			// Try to parse request ID for error response
-			var msg map[string]interface{}
-			if sonic.Unmarshal(data, &msg) == nil {
-				if d, ok := msg["d"].(map[string]interface{}); ok {
-					if r, ok := d["r"].(float64); ok {
-						c.sendFirebaseAuthError(int(r), "project not found")
-					}
-				}
-			}
-		} else {
+		if c.protocol == ProtocolLark {
 			c.sendError("project not found")
+		} else if req.firebaseID > 0 {
+			c.sendFirebaseAuthError(req.firebaseID, "project not found")
 		}
 		return
 	}
 
-	// Store project config
-	c.projectConfig = project
-
-	// Parse this message's request ID for the response (needed for both
-	// success and error).
-	var requestID int
-	var larkRequestID string
-	var msg map[string]interface{}
-	if sonic.Unmarshal(data, &msg) == nil {
-		if c.protocol == ProtocolFirebase {
-			if d, ok := msg["d"].(map[string]interface{}); ok {
-				if r, ok := d["r"].(float64); ok {
-					requestID = int(r)
-				}
-			}
-		} else {
-			larkRequestID, _ = msg["r"].(string)
-		}
-	}
-	answerID := larkRequestID
-	if c.protocol == ProtocolFirebase {
-		answerID = strconv.Itoa(requestID)
-	}
-
 	// Validate auth
-	authPayload, err := c.validateAuth(project)
+	authPayload, err := c.validateAuth(project, req.token)
 	if err != nil {
 		// Check if already sent (avoid double-send)
 		if !c.markAuthResponseSent(answerID) {
 			return
 		}
 
-		// Send error response
-		if c.protocol == ProtocolLark {
-			c.sendLarkAuthError(larkRequestID, auth.UserFriendlyError(err))
-		} else if requestID > 0 {
-			c.sendFirebaseAuthError(requestID, auth.UserFriendlyError(err))
-		}
+		c.answerAuthError(req, err)
+		return
+	}
+
+	// If already connected to backend, send AUTH_CHANGED
+	if be := c.backend.Load(); be != nil && !c.sendAuthChanged(be, authPayload) {
 		return
 	}
 
 	// Check if already sent (avoid double-send)
-	if !c.markAuthResponseSent(answerID) {
-		return
+	if c.markAuthResponseSent(answerID) {
+		c.answerAuth(req, authPayload)
 	}
+}
 
-	// Send success response based on protocol
-	if c.protocol == ProtocolLark {
-		c.sendLarkAuthAck(larkRequestID, authPayload)
-	} else if requestID > 0 {
-		c.sendFirebaseOK(requestID, map[string]interface{}{
+// answerAuth tells the client its auth or unauth request succeeded.
+func (c *ClientConn) answerAuth(req authRequest, authPayload *backend.AuthPayload) {
+	if c.protocol == ProtocolLark && req.larkID != "" {
+		c.sendLarkAuthAck(req.larkID, authPayload)
+	} else if c.protocol == ProtocolFirebase && req.firebaseID > 0 {
+		c.sendFirebaseOK(req.firebaseID, map[string]interface{}{
 			"auth": map[string]interface{}{"uid": authPayload.UID},
 		})
 	}
+}
 
-	// If already connected to backend, send AUTH_CHANGED
-	if c.backend != nil {
-		authBytes, err := backend.EncodeAuthPayload(authPayload)
-		if err != nil {
-			logger.Error("Auth encode error", "client_id", c.id, "error", err)
-			return
-		}
-		c.backend.SendMessage(&backend.Message{
+// answerAuthError tells the client why its auth request failed.
+func (c *ClientConn) answerAuthError(req authRequest, err error) {
+	if c.protocol == ProtocolLark && req.larkID != "" {
+		c.sendLarkAuthError(req.larkID, auth.UserFriendlyError(err))
+	} else if c.protocol == ProtocolFirebase && req.firebaseID > 0 {
+		c.sendFirebaseAuthError(req.firebaseID, auth.UserFriendlyError(err))
+	}
+}
+
+// sendAuthChanged tells the backend who the client is now. If that can't be
+// queued, the server would keep applying the old login, so the client is
+// dropped and sendAuthChanged returns false: the request must not be answered.
+func (c *ClientConn) sendAuthChanged(be *backend.Backend, authPayload *backend.AuthPayload) bool {
+	authBytes, err := backend.EncodeAuthPayload(authPayload)
+	if err == nil {
+		err = be.SendMessage(&backend.Message{
 			Type:     backend.MsgTypeAuthChanged,
 			ClientID: c.id,
 			Payload:  authBytes,
 		})
 	}
+	if err != nil {
+		c.Kick("auth change not delivered", "error", err)
+		return false
+	}
+	return true
 }
 
 // sendLarkAuthAck sends the Lark AuthAck response
@@ -1366,16 +1430,19 @@ func (c *ClientConn) sendLarkAuthError(requestID, errMsg string) {
 	c.sendDirect(data, true)
 }
 
-// isAuthMessage checks if a message is an auth message that should be handled locally
 // Precomputed byte slices for fast auth detection (no allocations)
 var (
-	larkAuthPattern      = []byte(`"o":"au"`)
-	larkUnauthPattern    = []byte(`"o":"ua"`)
-	firebaseAuthPattern  = []byte(`"a":"auth"`)
-	firebaseGauthPattern = []byte(`"a":"gauth"`)
+	larkAuthPattern       = []byte(`"o":"au"`)
+	larkUnauthPattern     = []byte(`"o":"ua"`)
+	firebaseAuthPattern   = []byte(`"a":"auth"`)
+	firebaseGauthPattern  = []byte(`"a":"gauth"`)
+	firebaseUnauthPattern = []byte(`"a":"unauth"`)
 )
 
-func (c *ClientConn) isAuthMessage(data []byte) bool {
+// authAction returns the action of an auth message, which the edge handles
+// itself: "au" or "ua" from a Lark client, "auth", "gauth" or "unauth" from a
+// Firebase client. Returns "" for any other message.
+func (c *ClientConn) authAction(data []byte) string {
 	// Fast path: scan first 64 bytes for auth patterns before expensive JSON parse
 	// Auth messages are small; a large message is definitely not auth
 	header := data
@@ -1385,110 +1452,74 @@ func (c *ClientConn) isAuthMessage(data []byte) bool {
 
 	if c.protocol == ProtocolLark {
 		if !bytes.Contains(header, larkAuthPattern) && !bytes.Contains(header, larkUnauthPattern) {
-			return false
+			return ""
 		}
 	} else {
-		if !bytes.Contains(header, firebaseAuthPattern) && !bytes.Contains(header, firebaseGauthPattern) {
-			return false
+		if !bytes.Contains(header, firebaseAuthPattern) && !bytes.Contains(header, firebaseGauthPattern) &&
+			!bytes.Contains(header, firebaseUnauthPattern) {
+			return ""
 		}
 	}
 
 	// Potential auth message - confirm with JSON parse
 	var msg map[string]interface{}
 	if err := sonic.Unmarshal(data, &msg); err != nil {
-		return false
+		return ""
 	}
 
 	if c.protocol == ProtocolLark {
 		op, _ := msg["o"].(string)
-		return op == "au" || op == "ua"
+		if op == "au" || op == "ua" {
+			return op
+		}
+		return ""
 	}
 
-	// Firebase auth: {"t": "d", "d": {"a": "auth"|"gauth", ...}}
+	// Firebase auth: {"t": "d", "d": {"a": "auth"|"gauth"|"unauth", ...}}
 	t, _ := msg["t"].(string)
 	if t != "d" {
-		return false
+		return ""
 	}
 	d, _ := msg["d"].(map[string]interface{})
 	if d == nil {
-		return false
+		return ""
 	}
 	a, _ := d["a"].(string)
-	return a == "auth" || a == "gauth"
+	if a == "auth" || a == "gauth" || a == "unauth" {
+		return a
+	}
+	return ""
 }
 
 // handleLateAuth handles an auth message that arrives after the client is already forwarding
-// Validates the token and sends AUTH_CHANGED to backend
+// Validates the token, sends AUTH_CHANGED to backend, then answers the client
 func (c *ClientConn) handleLateAuth(data []byte) {
-	var msg map[string]interface{}
-	if err := sonic.Unmarshal(data, &msg); err != nil {
-		// Invalid JSON - already forwarded to backend, nothing more to do
-		return
-	}
-
-	// Extract token from message
-	var token string
-	var requestID int
-	var larkRequestID string
-
-	if c.protocol == ProtocolLark {
-		// Lark auth: {"o": "au", "t": "<token>", "r": "<requestId>"}; unauth
-		// ({"o": "ua", "r": ...}) has no token, so it signs out to anonymous.
-		token, _ = msg["t"].(string)
-		larkRequestID, _ = msg["r"].(string)
-	} else {
-		// Firebase auth: {"t": "d", "d": {"r": 1, "a": "auth", "b": {"cred": "<token>"}}}
-		d, _ := msg["d"].(map[string]interface{})
-		if d != nil {
-			if r, ok := d["r"].(float64); ok {
-				requestID = int(r)
-			}
-			if b, ok := d["b"].(map[string]interface{}); ok {
-				token, _ = b["cred"].(string)
-			}
-		}
-	}
-
-	// Fetch project config for validation (cached — secret keys rarely change)
-	project, err := c.server.GetProjectCached(c.server.ctx, c.projectID)
+	req, err := c.parseAuthRequest(data)
 	if err != nil {
-		logger.Error("Late auth project lookup failed", "client_id", c.id, "project", c.projectID, "error", err)
-		// Message already forwarded to backend, nothing more to do locally
 		return
 	}
 
-	// Validate token
-	var authPayload *backend.AuthPayload
-	if token == "" {
-		// Empty token = sign out to anonymous
-		authPayload = &backend.AuthPayload{
-			UID:      "",
-			Provider: "anonymous",
-			Claims:   make(map[string]any),
+	var info *auth.Info // nil signs out to anonymous
+	authPayload := anonymousAuth()
+	if req.token != "" {
+		// Fetch project config for validation (cached — secret keys rarely change)
+		project, err := c.server.GetProjectCached(c.server.ctx, c.projectID)
+		if err != nil {
+			logger.Error("Late auth project lookup failed", "client_id", c.id, "project", c.projectID, "error", err)
+			return
 		}
-		c.authToken = ""
-		c.authInfo = nil
-	} else {
-		// Validate the token
-		info, err := c.server.authValidator.ValidateForProject(
-			token,
+
+		info, err = c.server.authValidator.ValidateForProject(
+			req.token,
 			project.SecretKey,
 			project.AdminSecretKey,
 			project.FirebaseProjectID,
 		)
 		if err != nil {
 			logger.Debug("Late auth validation failed", "client_id", c.id, "error", auth.UserFriendlyError(err))
-			// Send error response to client
-			if c.protocol == ProtocolFirebase && requestID > 0 {
-				c.sendFirebaseAuthError(requestID, auth.UserFriendlyError(err))
-			} else if c.protocol == ProtocolLark && larkRequestID != "" {
-				c.sendLarkAuthError(larkRequestID, auth.UserFriendlyError(err))
-			}
+			c.answerAuthError(req, err)
 			return
 		}
-
-		c.authToken = token
-		c.authInfo = info
 		authPayload = &backend.AuthPayload{
 			UID:         info.UID,
 			Provider:    info.Provider,
@@ -1497,33 +1528,12 @@ func (c *ClientConn) handleLateAuth(data []byte) {
 		}
 	}
 
-	// Send AUTH_CHANGED to backend
-	authBytes, err := backend.EncodeAuthPayload(authPayload)
-	if err != nil {
-		logger.Error("Late auth encode error", "client_id", c.id, "error", err)
+	be := c.backend.Load()
+	if be == nil || !c.sendAuthChanged(be, authPayload) {
 		return
 	}
-
-	err = c.backend.SendMessage(&backend.Message{
-		Type:     backend.MsgTypeAuthChanged,
-		ClientID: c.id,
-		Payload:  authBytes,
-	})
-	if err != nil {
-		logger.Error("Late auth failed to send AUTH_CHANGED", "client_id", c.id, "error", err)
-	}
-
-	// Send success response to client (late auth always sends response, no double-send check needed
-	// since this is for auth that arrives after initial routing is complete)
-	if c.protocol == ProtocolFirebase && requestID > 0 {
-		c.sendFirebaseOK(requestID, map[string]interface{}{
-			"auth": map[string]interface{}{"uid": authPayload.UID},
-		})
-	} else if c.protocol == ProtocolLark && larkRequestID != "" {
-		// Send Lark AuthAck from proxy, answering this request rather than the first auth
-		c.sendLarkAuthAck(larkRequestID, authPayload)
-	}
-	// Note: message is already forwarded to backend before this function is called
+	c.authInfo = info
+	c.answerAuth(req, authPayload)
 }
 
 // sendFirebaseAuthError sends a Firebase auth error response
@@ -1549,7 +1559,8 @@ const maxForwardSize = 300 * 1024 * 1024 // 300MB
 
 // forwardToBackend forwards a message to the backend
 func (c *ClientConn) forwardToBackend(data []byte) {
-	if c.backend == nil {
+	be := c.backend.Load()
+	if be == nil {
 		return
 	}
 
@@ -1559,7 +1570,7 @@ func (c *ClientConn) forwardToBackend(data []byte) {
 		return
 	}
 
-	err := c.backend.SendMessage(&backend.Message{
+	err := be.SendMessage(&backend.Message{
 		Type:     backend.MsgTypeData,
 		ClientID: c.id,
 		Payload:  data,
@@ -1602,11 +1613,7 @@ func (c *ClientConn) Close() {
 
 	c.SetState(StateClosing)
 
-	serverID := ""
-	if c.backend != nil {
-		serverID = c.backend.ServerID
-	}
-	logger.Debug("Client disconnected", "client_id", c.id, "project", c.projectID, "database", c.databaseID, "server", serverID)
+	logger.Debug("Client disconnected", "client_id", c.id, "project", c.projectID, "database", c.databaseID, "server", c.serverID())
 
 	// Signal write goroutine to exit
 	close(c.done)
@@ -1622,21 +1629,19 @@ func (c *ClientConn) Close() {
 	c.outboxClosed = true
 	c.outboxMu.Unlock()
 
-	// Notify backend and unregister client from core mapping
-	if c.backend != nil {
-		c.backend.SendMessage(&backend.Message{
-			Type:     backend.MsgTypeDisconnect,
-			ClientID: c.id,
-			Payload:  []byte{backend.DisconnectClean},
-		})
-		c.backend.UnregisterClient(c.id)
+	// End the session on the server. The ID becomes available again once the
+	// DISCONNECT is on its way, so stop tracking this client under it first.
+	release := func() {}
+	if c.server != nil { // nil in tests
+		c.server.unregisterClient(c)
+		release = func() { c.server.releaseClientID(c.id) }
+	}
+	if be := c.backend.Load(); be != nil {
+		be.Disconnect(c.id, release)
+	} else {
+		release()
 	}
 
 	// Close transport
 	c.transport.Close()
-
-	// Unregister (nil check for tests)
-	if c.server != nil {
-		c.server.unregisterClient(c)
-	}
 }

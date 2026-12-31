@@ -229,8 +229,11 @@ type Pool struct {
 	writeTimeout   time.Duration
 	readTimeout    time.Duration
 	connsPerCore   int    // Number of connections per core (default: 2)
+	inboxSize      int    // Messages a backend's inbox holds before sends to it fail
 	serverSecret   string // Shared secret to authenticate the proxy→server handshake
 }
+
+const defaultInboxSize = 3000000
 
 // NewPool creates a new backend connection pool
 func NewPool(connsPerCore int, serverSecret string) *Pool {
@@ -243,8 +246,17 @@ func NewPool(connsPerCore int, serverSecret string) *Pool {
 		writeTimeout:   10 * time.Second,
 		readTimeout:    30 * time.Second,
 		connsPerCore:   connsPerCore,
+		inboxSize:      defaultInboxSize,
 		serverSecret:   serverSecret,
 	}
+}
+
+// SetInboxSize sets how many messages a backend's inbox holds before sends to
+// it fail. It applies to backends added afterwards.
+func (p *Pool) SetInboxSize(size int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.inboxSize = size
 }
 
 // SetClientRegistry sets the client registry for routing responses
@@ -334,7 +346,7 @@ func (p *Pool) AddBackend(serverID, address string) error {
 		projectCores: make(map[string]map[int]bool),
 		coreMetrics:  make([]CoreMetrics, nrCores),
 		pool:         p,
-		inbox:        make(chan *inboxMessage, 3000000),
+		inbox:        make(chan *inboxMessage, p.inboxSize),
 		controlChan:  make(chan *ControlMessage, 10000),
 		evictionChan: make(chan EvictionRequest, 10000),
 		done:         make(chan struct{}),
@@ -623,9 +635,18 @@ func (b *Backend) SendMessage(msg *Message) error {
 }
 
 // SendConnect sends a CONNECT message for a new client
-// This also registers the client with the target core
+// This also registers the client with the target core. If it returns an error,
+// nothing was sent and the client isn't registered.
 func (b *Backend) SendConnect(clientID uint32, projectID, databaseID string, payload []byte) error {
 	coreID := b.RegisterClient(clientID, projectID, databaseID)
+
+	b.mu.RLock()
+	closed := b.closed
+	b.mu.RUnlock()
+	if closed {
+		b.UnregisterClient(clientID)
+		return ErrPoolClosed
+	}
 
 	msg := &Message{
 		Type:     MsgTypeConnect,
@@ -638,8 +659,54 @@ func (b *Backend) SendConnect(clientID uint32, projectID, databaseID string, pay
 		return nil
 	default:
 		logger.Warn("Inbox full, dropping CONNECT", "server_id", b.ServerID, "client_id", clientID)
+		b.UnregisterClient(clientID)
 		return errors.New("backend inbox full")
 	}
+}
+
+// Disconnect ends a client's session on the server, and calls released once the
+// client's ID can be given to another client: when the DISCONNECT is queued, or
+// when the backend has closed, which ends every session on it. Before that, a
+// new client with the same ID would be joined to the old client's session.
+//
+// Disconnect doesn't block. If the inbox is full it waits in the background.
+func (b *Backend) Disconnect(clientID uint32, released func()) {
+	b.mu.RLock()
+	coreID, ok := b.clientToCore[clientID]
+	b.mu.RUnlock()
+	if !ok {
+		released()
+		return
+	}
+
+	finish := func() {
+		b.UnregisterClient(clientID)
+		released()
+	}
+	im := &inboxMessage{
+		msg: &Message{
+			Type:     MsgTypeDisconnect,
+			ClientID: clientID,
+			Payload:  []byte{DisconnectClean},
+		},
+		coreID: coreID,
+	}
+
+	select {
+	case b.inbox <- im:
+		finish()
+		return
+	default:
+	}
+
+	logger.Warn("Inbox full, waiting to send DISCONNECT", "server_id", b.ServerID, "client_id", clientID)
+	go func() {
+		select {
+		case b.inbox <- im:
+		case <-b.done:
+		}
+		finish()
+	}()
 }
 
 // batcherLoop accumulates messages and flushes them as batches.

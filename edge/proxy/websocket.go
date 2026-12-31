@@ -194,6 +194,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Extract project ID (and optional database ID) from subdomain
+	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
+	if projectID == "" {
+		logger.Warn("WS no project ID in request", "host", r.Host)
+		conn.Close()
+		return
+	}
+
 	transport := NewWebSocketTransport(conn)
 	clientID := s.allocateClientID()
 	if clientID == 0 {
@@ -204,14 +212,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	client := newClientConn(s, clientID, transport, ProtocolLark)
 	transport.SetClient(client)
 
-	// Extract project ID (and optional database ID) from subdomain
-	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
 	client.projectID = projectID
-	if client.projectID == "" {
-		logger.Warn("WS no project ID in request", "host", r.Host)
-		conn.Close()
-		return
-	}
 	if subdomainDB != "" {
 		client.databaseID = subdomainDB
 	}
@@ -251,6 +252,18 @@ func (s *Server) handleFirebaseWebSocket(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Extract project ID (and optional database ID) from hostname or ns= query param
+	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
+	if projectID == "" {
+		// Fall back to ns= query param
+		projectID = r.URL.Query().Get("ns")
+	}
+	if projectID == "" {
+		logger.Warn("Firebase WS no project ID in request")
+		conn.Close()
+		return
+	}
+
 	transport := NewWebSocketTransport(conn)
 	clientID := s.allocateClientID()
 	if clientID == 0 {
@@ -264,21 +277,9 @@ func (s *Server) handleFirebaseWebSocket(w http.ResponseWriter, r *http.Request)
 	// Store hostname for metadata
 	client.hostname = r.Host
 
-	// Extract project ID (and optional database ID) from hostname or ns= query param
-	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
 	client.projectID = projectID
-	if client.projectID == "" {
-		// Fall back to ns= query param
-		client.projectID = r.URL.Query().Get("ns")
-	}
 	if subdomainDB != "" {
 		client.databaseID = subdomainDB
-	}
-
-	if client.projectID == "" {
-		logger.Warn("Firebase WS no project ID in request")
-		conn.Close()
-		return
 	}
 
 	// Start fetching project config immediately (async)
