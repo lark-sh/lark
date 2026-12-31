@@ -433,6 +433,147 @@ fn rules_only_approve_the_query_that_is_served() {
     })
 }
 
+/// A comparison with a bound the query doesn't have is false, whichever way
+/// round it is written.
+#[test]
+fn a_rule_on_a_query_bound_needs_the_bound() {
+    block_on(async {
+        let data = json!({"l": {"a": 1, "b": 2, "c": 3}});
+        for (rule, query, allowed) in [
+            ("query.limitToFirst <= 2", json!({}), false),
+            ("query.limitToFirst <= 2", json!({"limitToLast": 1}), false),
+            ("query.limitToFirst <= 2", json!({"limitToFirst": 2}), true),
+            ("query.limitToFirst <= 2", json!({"limitToFirst": 3}), false),
+            ("2 >= query.limitToLast", json!({}), false),
+            ("2 >= query.limitToLast", json!({"limitToLast": 2}), true),
+            ("query.limitToFirst < 2", json!({}), false),
+            ("query.endAt <= 2", json!({}), false),
+            ("query.endAt <= 2", json!({"endAt": 2}), true),
+            ("query.startAt >= 0", json!({}), false),
+            ("query.startAt >= 0", json!({"startAt": 0}), true),
+            ("query.startAt > -1", json!({}), false),
+            // Leaving a bound out can still be allowed on purpose.
+            (
+                "query.limitToFirst === null || query.limitToFirst <= 2",
+                json!({}),
+                true,
+            ),
+        ] {
+            let rules = json!({"l": {".read": rule}});
+            for op in ["o", "sb"] {
+                let mut msg = json!({"o": op, "p": "/l", "orderBy": "value"});
+                for (key, value) in query.as_object().unwrap() {
+                    msg[key] = value.clone();
+                }
+                let mut f = Fixture::new(rules.clone(), data.clone());
+                let expected = if allowed { OK } else { DENIED };
+                assert_eq!(f.send(msg.clone()).await, expected, "{rule}: {msg}");
+            }
+        }
+
+        // The same without a query.
+        let mut f = Fixture::new(json!({"l": {".read": "query.limitToFirst <= 2"}}), data);
+        assert_eq!(f.send(json!({"o": "o", "p": "/l"})).await, DENIED);
+    })
+}
+
+/// `equalTo` in a rule holds for a Lark client, which sends it as such, and for
+/// a Firebase SDK, which sends a start and an end with the same value.
+#[test]
+fn an_equal_to_rule_holds_for_every_sdk() {
+    use crate::transport::firebase_adapter::FirebaseAdapter;
+    block_on(async {
+        let data = json!({"notes": {"n1": {"owner": "alice"}, "n2": {"owner": "bob"}}});
+        let firebase = |query: Value| {
+            let frame = json!({"t": "d", "d": {"r": 1, "a": "q", "b": {"p": "/notes", "q": query, "t": 1, "h": ""}}});
+            let adapter = FirebaseAdapter::new("p", "h");
+            let (msg, _) = adapter
+                .translate_incoming(&serde_json::to_vec(&frame).unwrap())
+                .unwrap();
+            serde_json::to_value(msg.unwrap()).unwrap()
+        };
+        let lark = |bounds: Value| {
+            let mut msg = json!({"o": "o", "p": "/notes", "orderByChild": "owner"});
+            for (key, value) in bounds.as_object().unwrap() {
+                msg[key] = value.clone();
+            }
+            msg
+        };
+        let owner = "query.orderByChild === 'owner' && query.equalTo === 'alice'";
+        for (rule, msg, allowed) in [
+            (owner, lark(json!({"equalTo": "alice"})), true),
+            (owner, lark(json!({"equalTo": "bob"})), false),
+            (
+                owner,
+                firebase(json!({"sp": "alice", "ep": "alice", "i": "owner"})),
+                true,
+            ),
+            (
+                owner,
+                firebase(json!({"sp": "bob", "ep": "bob", "i": "owner"})),
+                false,
+            ),
+            (
+                owner,
+                firebase(json!({"sp": "alice", "ep": "bob", "i": "owner"})),
+                false,
+            ),
+            // Not the same value: one end leaves it out.
+            (
+                owner,
+                firebase(json!({"sp": "alice", "sin": false, "ep": "alice", "i": "owner"})),
+                false,
+            ),
+            (owner, firebase(json!({"sp": "alice", "i": "owner"})), false),
+            (owner, firebase(json!({"i": "owner"})), false),
+            // A rule on the range holds for an equalTo in it.
+            (
+                "query.startAt >= 'a' && query.endAt <= 'b'",
+                lark(json!({"equalTo": "alice"})),
+                true,
+            ),
+            (
+                "query.startAt >= 'a' && query.endAt <= 'b'",
+                lark(json!({"equalTo": "bob"})),
+                false,
+            ),
+        ] {
+            let mut f = Fixture::new(json!({"notes": {".read": rule}}), data.clone());
+            let expected = if allowed { OK } else { DENIED };
+            assert_eq!(f.send(msg.clone()).await, expected, "{rule}: {msg}");
+        }
+    })
+}
+
+/// A query ordered by a child called `key` or `value` isn't the one ordered by
+/// the children's own keys or values.
+#[test]
+fn ordering_by_a_child_called_key_is_its_own_query() {
+    block_on(async {
+        let data = json!({"l": {"a": {"key": 9, "value": 9}, "b": {"key": 1, "value": 1}}});
+        for name in ["key", "value"] {
+            let mut f = Fixture::new(json!({".read": true}), data.clone());
+            let by_own =
+                json!({"o": "sb", "p": "/l", "orderBy": name, "limitToFirst": 1, "tag": 1});
+            let by_child =
+                json!({"o": "sb", "p": "/l", "orderByChild": name, "limitToFirst": 1, "tag": 2});
+            assert_eq!(f.send(by_own).await, OK);
+            assert_eq!(f.send(by_child).await, OK);
+            let sent = f.sent.lock().unwrap();
+            let shown: Vec<Value> = sent
+                .iter()
+                .map(|frame| serde_json::from_slice::<Value>(frame).unwrap())
+                .filter(|frame| frame["ev"] == "put")
+                .collect();
+            assert_eq!(
+                shown.last().unwrap()["v"],
+                json!({"b": {"key": 1, "value": 1}}),
+                "{name}: {shown:?}"
+            );
+        }
+    })
+}
+
 // =============================================================================
 // Requests with several writes are checked against what they leave together
 // =============================================================================

@@ -1201,7 +1201,7 @@ mod tests {
         };
         assert!(!eval.can_read(&ctx2).unwrap());
 
-        // No limit — null <= 1000 is true in JS semantics (null coerces to 0)
+        // No limit
         let mut no_limit = HashMap::new();
         no_limit.insert("orderByKey".to_string(), JsonValue::Bool(true));
 
@@ -1210,7 +1210,7 @@ mod tests {
             query: Some(Arc::new(no_limit)),
             ..Default::default()
         };
-        assert!(eval.can_read(&ctx3).unwrap());
+        assert!(!eval.can_read(&ctx3).unwrap());
 
         // No query at all — denied (query is null, query.orderByKey is null = falsy)
         let ctx4 = RulesContext {
