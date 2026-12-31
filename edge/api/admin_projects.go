@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lark-sh/lark/edge/api/rulecheck"
 	"github.com/lark-sh/lark/edge/db"
 	"github.com/lark-sh/lark/edge/jwt"
 	"github.com/lark-sh/lark/edge/logger"
@@ -84,6 +85,10 @@ func (s *Server) handleAdminCreateProject(w http.ResponseWriter, r *http.Request
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := rulecheck.Check(req.RulesJSON); err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid rules: "+err.Error())
+		return
+	}
 	rules := req.RulesJSON
 	if rules == "" {
 		rules = defaultStarterRules()
@@ -140,6 +145,10 @@ func (s *Server) handleAdminUpdateProject(w http.ResponseWriter, r *http.Request
 		project.Name = strings.TrimSpace(*req.Name)
 	}
 	if req.RulesJSON != nil {
+		if err := rulecheck.Check(*req.RulesJSON); err != nil {
+			s.writeError(w, http.StatusBadRequest, "invalid rules: "+err.Error())
+			return
+		}
 		project.RulesJSON = *req.RulesJSON
 	}
 	if req.Ephemeral != nil {

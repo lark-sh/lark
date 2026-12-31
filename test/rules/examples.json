@@ -1,0 +1,108 @@
+{
+  "accepted": {
+    "blank": " \n\t",
+    "block comment": "/* rules\n for this app */ {\"rules\":{}}",
+    "depth": "{\"rules\":{\".read\":\"((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))\"}}",
+    "empty": "",
+    "expression": "{\"rules\":{\"$uid\":{\".validate\":\"newData.hasChildren(['a', 'b']) && !(data.child('n').val() / 2 >= -1.5) ? newData.val().matches(/^[a-z\\\\/]+$/i) : auth.token.admin === true\"}}}",
+    "ignored index": "{\"rules\":{\"a\":{\".indexOn\":[\"x\",\"y\"]}}}",
+    "line comments and trailing commas": "//auth = player or gm\n{\n  \"rules\": {\n    \".read\": \"auth != null\", // signed in\n    \".write\": \"auth != null\",\n  },\n}",
+    "no rules": "{}",
+    "no wrapper": "{\".read\":true,\"a\":{\".write\":false}}",
+    "plain": "{\"rules\":{\".read\":true,\".write\":\"auth != null\"}}",
+    "single quotes": "{rules:{'.read':'auth.uid === \"x\"'}}",
+    "slashes in value": "{\"rules\":{\".read\":\"root.child('a//b/*').exists()\"}}",
+    "starter rules": "{\"rules\":{\".read\":\"now < 1799000000000\",\".write\":\"now < 1799000000000\"}}",
+    "volatile": "{\"rules\":{\"players\":{\"$id\":{\".volatile\":true}}}}"
+  },
+  "refused": {
+    "array": {
+      "error": "must be a JSON object",
+      "rules": "[]"
+    },
+    "assignment": {
+      "error": "unexpected character '=' at position 5",
+      "rules": "{\"rules\":{\".read\":\"auth = null\"}}"
+    },
+    "child not an object": {
+      "error": "/a: expected an object",
+      "rules": "{\"rules\":{\"a\":true}}"
+    },
+    "empty expression": {
+      "error": "/.read: expression is empty",
+      "rules": "{\"rules\":{\".read\":\"\"}}"
+    },
+    "half an expression": {
+      "error": "/$u/.read: expression is incomplete",
+      "rules": "{\"rules\":{\"$u\":{\".read\":\"auth.uid ===\"}}}"
+    },
+    "index access": {
+      "error": "unexpected \"[\"",
+      "rules": "{\"rules\":{\".read\":\"auth['uid'] === 'x'\"}}"
+    },
+    "missing brace": {
+      "error": "line 2, column 16: expected ',' or '}'",
+      "rules": "{\"rules\": {\n  \".read\": true\n"
+    },
+    "missing comma": {
+      "error": "line 3, column 3: expected ',' or '}'",
+      "rules": "{\"rules\": {\n  \".read\": true\n  \".write\": true\n}}"
+    },
+    "nested too deep": {
+      "error": "nested more than 50",
+      "rules": "{\"rules\":{\".read\":\"(((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))\"}}"
+    },
+    "not JSON": {
+      "error": "line 1, column 1: expected a value",
+      "rules": "allow everyone"
+    },
+    "number as a rule": {
+      "error": "/.read: expected a string or boolean",
+      "rules": "{\"rules\":{\".read\":1}}"
+    },
+    "open regex": {
+      "error": "unterminated regular expression",
+      "rules": "{\"rules\":{\".read\":\"data.val().matches(/^a)\"}}"
+    },
+    "rules not an object": {
+      "error": "/rules: expected an object",
+      "rules": "{\"rules\":true}"
+    },
+    "text after the rules": {
+      "error": "line 1, column 14: unexpected '{' after the end",
+      "rules": "{\"rules\":{}} {}"
+    },
+    "too complex": {
+      "error": "too complex",
+      "rules": "{\"rules\":{\".read\":\"a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a\"}}"
+    },
+    "tree too deep": {
+      "error": "nested more than 127",
+      "rules": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+    },
+    "two wildcards": {
+      "error": "only one wildcard",
+      "rules": "{\"rules\":{\"$a\":{},\"$b\":{}}}"
+    },
+    "unbalanced": {
+      "error": "expected \")\"",
+      "rules": "{\"rules\":{\".read\":\"(auth != null\"}}"
+    },
+    "unknown rule": {
+      "error": "/a/.raed: unknown rule",
+      "rules": "{\"rules\":{\"a\":{\".raed\":true}}}"
+    },
+    "unterminated comment": {
+      "error": "unterminated comment",
+      "rules": "{\"rules\":{}} /* x"
+    },
+    "unterminated string": {
+      "error": "unterminated string",
+      "rules": "{\"rules\":{\".read\":\"auth}}"
+    },
+    "volatile not boolean": {
+      "error": "/.volatile: expected a boolean",
+      "rules": "{\"rules\":{\".volatile\":\"true\"}}"
+    }
+  }
+}

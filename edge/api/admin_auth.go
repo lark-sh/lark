@@ -76,13 +76,15 @@ func NewAccountID() string { return randomToken(16) }
 // don't collide on overlapping paths like /admin/projects/{id}.
 //
 // Routes that read or mutate authenticated state run through
-// requireSession; login/logout do not.
+// requireSession; login/logout do not. /me and change-password run through
+// requireSessionAnyPassword, so an account on a temporary password can load
+// the dashboard and set a new one, and nothing else.
 func (s *Server) registerAdminRoutes() {
 	// Auth.
 	s.mux.HandleFunc("POST /admin/api/login", s.handleAdminLogin)
 	s.mux.HandleFunc("POST /admin/api/logout", s.handleAdminLogout)
-	s.mux.HandleFunc("POST /admin/api/change-password", s.requireSession(s.handleAdminChangePassword))
-	s.mux.HandleFunc("GET /admin/api/me", s.requireSession(s.handleAdminMe))
+	s.mux.HandleFunc("POST /admin/api/change-password", s.requireSessionAnyPassword(s.handleAdminChangePassword))
+	s.mux.HandleFunc("GET /admin/api/me", s.requireSessionAnyPassword(s.handleAdminMe))
 
 	// Users.
 	s.mux.HandleFunc("GET /admin/api/users", s.requireSession(s.handleAdminListUsers))
@@ -222,7 +224,8 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.db.UpdateAccountPassword(r.Context(), account.ID, hash, false); err != nil {
+	// The account's other sessions end with the old password.
+	if err := s.db.UpdateAccountPassword(r.Context(), account.ID, hash, false, sessionIDFromContext(r.Context())); err != nil {
 		logger.Error("admin/change-password: update", "error", err, "account_id", account.ID)
 		s.writeError(w, http.StatusInternalServerError, "internal error")
 		return

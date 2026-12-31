@@ -447,6 +447,12 @@ With an interval of `0`, a write whose flush fails (a full disk, for example) is
 
 Because the interval is in-memory buffering (not batching for throughput on a single connection), lowering it or setting it to `0` increases the fsync/flush rate and therefore write latency. Pick the weakest setting that meets your data-loss tolerance. These are process-wide (all databases on the node share them), set once at startup. See [Durability in TESTING.md](../TESTING.md#durability) for what each mode can lose in each kind of crash.
 
+#### WAL files and disk use
+
+`lark-server` doesn't delete WAL files. After a file is compacted into the blob, startup no longer reads it, but it stays in the database's `wal/` directory, and `lark-compact` doesn't remove it either. Disk use therefore grows with how much is written to a database, not just with how much data it holds. Allow for that when you size the disk, and alert on free space.
+
+Don't clear out `wal/` by hand. A database needs every WAL file since its last compaction, and deleting one of those loses writes or stops the database from loading.
+
 ### `lark-edge` (the gateway / coordinator)
 
 | Env | Default | Notes |

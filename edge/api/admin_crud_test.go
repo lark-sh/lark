@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/lark-sh/lark/edge/db"
@@ -230,6 +232,57 @@ func TestProjects_CreateListGetUpdateDelete(t *testing.T) {
 	}
 	if code := getJSON(t, s, "/admin/api/projects/my-app", cookie, nil); code != http.StatusNotFound {
 		t.Errorf("post-delete get: got %d, want 404", code)
+	}
+}
+
+// Rules the server would refuse are refused when they're saved, and leave the
+// project as it was.
+func TestProjects_RulesChecked(t *testing.T) {
+	s, store, cleanup := newTestServer(t)
+	defer cleanup()
+	cookie := loggedIn(t, s, "admin@local", "admin-password-1")
+
+	const broken = `{"rules":{".read":"auth.uid ==="}}`
+	const relaxed = "// signed in\n{\"rules\": {\".read\": \"auth != null\", },}"
+
+	resp := postJSON(t, s, "/admin/api/projects", adminCreateProjectRequest{
+		ID: "app", Name: "App", RulesJSON: broken,
+	}, cookie)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("create with broken rules: got %d, want 400", resp.StatusCode)
+	}
+	if body, _ := io.ReadAll(resp.Body); !strings.Contains(string(body), "/.read: expression is incomplete") {
+		t.Errorf("create error doesn't say what's wrong: %s", body)
+	}
+	if _, err := store.GetProjectByID(context.Background(), "app"); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("project exists after a refused create (err %v)", err)
+	}
+
+	var created db.Project
+	if code := reqJSON(t, s, http.MethodPost, "/admin/api/projects", adminCreateProjectRequest{
+		ID: "app", Name: "App", RulesJSON: relaxed,
+	}, cookie, &created); code != http.StatusCreated {
+		t.Fatalf("create with comments and trailing commas: got %d, want 201", code)
+	}
+
+	update := func(name, rules string) int {
+		return reqJSON(t, s, http.MethodPatch, "/admin/api/projects/app",
+			adminUpdateProjectRequest{Name: &name, RulesJSON: &rules}, cookie, nil)
+	}
+	if code := update("Renamed", broken); code != http.StatusBadRequest {
+		t.Errorf("update with broken rules: got %d, want 400", code)
+	}
+	p, err := store.GetProjectByID(context.Background(), "app")
+	if err != nil {
+		t.Fatalf("GetProjectByID: %v", err)
+	}
+	if p.Name != "App" || p.RulesJSON != relaxed || p.ConfigVersion != created.ConfigVersion {
+		t.Errorf("a refused update changed the project: %+v", p)
+	}
+
+	// Empty rules leave the project open.
+	if code := update("App", ""); code != http.StatusOK {
+		t.Errorf("update with empty rules: got %d, want 200", code)
 	}
 }
 

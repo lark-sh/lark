@@ -2,10 +2,7 @@
 // It only extracts volatile paths - no expression evaluation.
 package rules
 
-import (
-	"encoding/json"
-	"strings"
-)
+import "strings"
 
 // ruleNode represents a node in the rules tree (internal).
 type ruleNode struct {
@@ -23,11 +20,12 @@ func GetVolatilePaths(rulesJSON string) []string {
 		return nil
 	}
 
-	// Strip comments before parsing (Firebase rules allow JS-style comments)
-	cleaned := stripJSONComments(rulesJSON)
-
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(cleaned), &raw); err != nil {
+	parsed, err := ParseJSON5(rulesJSON)
+	if err != nil {
+		return nil
+	}
+	raw, ok := parsed.(map[string]any)
+	if !ok {
 		return nil
 	}
 
@@ -113,78 +111,4 @@ func collectVolatilePaths(node *ruleNode, currentPath string, paths *[]string) {
 		childPath := currentPath + "/*"
 		collectVolatilePaths(node.Wildcard, childPath, paths)
 	}
-}
-
-// stripJSONComments removes JS-style comments from JSON.
-// Handles both // line comments and /* block comments */.
-// Correctly handles strings containing comment-like sequences.
-func stripJSONComments(s string) string {
-	var result strings.Builder
-	result.Grow(len(s))
-
-	i := 0
-	for i < len(s) {
-		// Check for string start
-		if s[i] == '"' {
-			// Copy string including quotes, handling escapes
-			result.WriteByte(s[i])
-			i++
-			for i < len(s) {
-				if s[i] == '\\' && i+1 < len(s) {
-					// Escaped character - copy both
-					result.WriteByte(s[i])
-					result.WriteByte(s[i+1])
-					i += 2
-				} else if s[i] == '"' {
-					// End of string
-					result.WriteByte(s[i])
-					i++
-					break
-				} else {
-					result.WriteByte(s[i])
-					i++
-				}
-			}
-			continue
-		}
-
-		// Check for line comment //
-		if i+1 < len(s) && s[i] == '/' && s[i+1] == '/' {
-			// Skip until end of line
-			i += 2
-			for i < len(s) && s[i] != '\n' {
-				i++
-			}
-			// Keep the newline for line number preservation
-			if i < len(s) {
-				result.WriteByte('\n')
-				i++
-			}
-			continue
-		}
-
-		// Check for block comment /* */
-		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
-			// Skip until */
-			i += 2
-			for i+1 < len(s) {
-				if s[i] == '*' && s[i+1] == '/' {
-					i += 2
-					break
-				}
-				// Preserve newlines for line number preservation
-				if s[i] == '\n' {
-					result.WriteByte('\n')
-				}
-				i++
-			}
-			continue
-		}
-
-		// Regular character
-		result.WriteByte(s[i])
-		i++
-	}
-
-	return result.String()
 }

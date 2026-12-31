@@ -483,6 +483,34 @@ pub fn default_rules() -> RuleSet {
 mod tests {
     use super::*;
 
+    /// The edge checks rules when they are saved, and its tests read the same
+    /// examples (edge/api/rulecheck), so that both agree about which are valid.
+    /// This reads rules the way `apply_config_push` does.
+    #[test]
+    fn test_shared_rule_examples() {
+        let examples: JsonValue =
+            serde_json::from_str(include_str!("../../../test/rules/examples.json")).unwrap();
+        let parse = |rules: &str| {
+            let rules = rules.trim();
+            if rules.is_empty() {
+                return Ok(()); // No rules
+            }
+            let value = json5::from_str(rules).map_err(|e| e.to_string())?;
+            crate::rules::parse_rules(&value).map(|_| ())
+        };
+        for (name, rules) in examples["accepted"].as_object().unwrap() {
+            if let Err(e) = parse(rules.as_str().unwrap()) {
+                panic!("{name}: {e}");
+            }
+        }
+        for (name, example) in examples["refused"].as_object().unwrap() {
+            assert!(
+                parse(example["rules"].as_str().unwrap()).is_err(),
+                "{name}: accepted"
+            );
+        }
+    }
+
     #[test]
     fn test_parse_simple_rules() {
         let rules = RuleSet::parse(
