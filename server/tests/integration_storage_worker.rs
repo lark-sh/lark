@@ -5,7 +5,7 @@
 //! 2. Storage worker picks up the completed WAL file
 //! 3. WAL entries are applied to the blob via BlobSession::apply_updates
 //! 4. Sequence file is updated
-//! 5. Processed WAL files are deleted
+//! 5. WAL files past the retention period are deleted
 //! 6. Data survives restart (reads from updated blob)
 
 mod common;
@@ -180,8 +180,7 @@ fn test_storage_worker_compacts_after_rotation() {
             seq
         );
 
-        // Verify: WAL files are NOT deleted by StorageWorker (that's lark-compact's job).
-        // After rotation we expect 2: the completed WAL + the active one.
+        // Verify: the compacted WAL file is new, so it's kept next to the active one.
         let wal_count = count_wal_files(data_dir, "test-project", "compact-db");
         assert!(
             wal_count >= 2,
@@ -217,7 +216,86 @@ fn test_storage_worker_compacts_after_rotation() {
         assert_eq!(client.once("/initial").await.unwrap(), json!("data"));
         assert_eq!(client.once("/bulk/item_0").await.unwrap(), json!(&chunk));
 
+        // Once that file is old, the next compaction deletes it.
+        let wal_dir = std::path::Path::new(data_dir).join("test-project/compact-db/wal");
+        let compacted = wal_dir.join(format!("{seq:06}.wal"));
+        make_old(&compacted);
+        trigger_rotation_and_wait(&client).await;
+        let next_seq = read_sequence(data_dir, "test-project", "compact-db");
+        assert!(next_seq > seq);
+        assert!(!compacted.exists());
+        assert!(wal_dir.join(format!("{next_seq:06}.wal")).exists());
+
         client.disconnect().await;
+    });
+}
+
+/// Set a WAL file's last write to longer ago than the default retention period.
+fn make_old(path: &std::path::Path) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let time = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    file.set_modified(time).unwrap();
+}
+
+/// Loading a database deletes old WAL files that are in the blob, and only those,
+/// but nothing while a backup holds the files still.
+#[test]
+fn test_loading_deletes_old_wal_files() {
+    run_test(|| async {
+        for held_by_backup in [false, true] {
+            let temp_dir = TempDir::new().unwrap();
+            let data_dir = temp_dir.path().to_str().unwrap();
+            write_test_blob(
+                data_dir,
+                "test-project",
+                "quiet-db",
+                &ArcValue::from_value(json!({"a": 1, "b": 2})),
+            );
+            let db_dir = temp_dir.path().join("test-project/quiet-db");
+            let wal_dir = db_dir.join("wal");
+            std::fs::create_dir_all(&wal_dir).unwrap();
+            std::fs::write(db_dir.join("sequence"), "2").unwrap();
+            for (seq, line) in [
+                (1, r#"{"o":"s","p":"/a","v":1}"#),
+                (2, r#"{"o":"s","p":"/b","v":2}"#),
+                (3, r#"{"o":"s","p":"/c","v":3}"#),
+            ] {
+                let path = wal_dir.join(format!("{seq:06}.wal"));
+                std::fs::write(&path, format!("{line}\n")).unwrap();
+                make_old(&path);
+            }
+            if held_by_backup {
+                std::fs::write(db_dir.join(".compacting"), "").unwrap();
+            }
+
+            // The second load reads what the first one left.
+            for _ in 0..2 {
+                let server = TestServer::with_persistence(data_dir);
+                server
+                    .set_rules_with_ephemeral(
+                        "test-project",
+                        json!({"rules": {".read": true, ".write": true}}),
+                        false,
+                    )
+                    .unwrap();
+                let mut client = server.client();
+                client.connect("test-project/quiet-db").await;
+                assert_eq!(
+                    client.once("/").await.unwrap(),
+                    json!({"a": 1, "b": 2, "c": 3})
+                );
+                glommio::timer::sleep(Duration::from_millis(100)).await;
+                client.disconnect().await;
+                server.shutdown().await;
+                glommio::timer::sleep(Duration::from_millis(100)).await;
+            }
+
+            for seq in 1..=2 {
+                let path = wal_dir.join(format!("{seq:06}.wal"));
+                assert_eq!(path.exists(), held_by_backup, "{path:?}");
+            }
+            assert!(wal_dir.join("000003.wal").exists(), "it isn't in the blob");
+        }
     });
 }
 

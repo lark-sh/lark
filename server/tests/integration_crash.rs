@@ -34,8 +34,8 @@ use crash_model::{DirDurability, Disk, Files, Rng, read_tree, write_tree};
 use glommio::{LocalExecutorBuilder, Placement};
 use lark_blob::io::StdBlobIO;
 use lark_blob::{ArcValue, write_blob};
-use lark_server::storage::WalEntry;
 use lark_server::storage::io_trace::{self, Op};
+use lark_server::storage::{WalEntry, WalRetention, set_wal_retention};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -283,6 +283,9 @@ where
             let result = catch_unwind(AssertUnwindSafe(|| {
                 io_trace::set_wal_rotation_size(WAL_ROTATION_SIZE);
                 durability.apply();
+                // Delete WAL files as soon as they are compacted, so that recovery
+                // can't count on any of them.
+                set_wal_retention(WalRetention::Days(0));
                 let executor = LocalExecutorBuilder::new(Placement::Unbound).make();
                 executor.unwrap().run(make())
             }));

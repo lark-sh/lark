@@ -159,6 +159,7 @@ impl Database {
             self.needs_startup_compaction = false;
             self.notify_compaction().await;
         }
+        self.request_wal_cleanup();
 
         // Transition to serving
         self.state = DatabaseState::Serving;

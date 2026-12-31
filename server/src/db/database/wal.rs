@@ -91,6 +91,17 @@ impl Database {
         }
     }
 
+    /// Ask the StorageWorker to delete WAL files past the retention period. If its
+    /// channel is full, the next load or compaction does it.
+    pub(super) fn request_wal_cleanup(&self) {
+        if let (Some(tx), Some(data_dir)) = (&self.compaction_tx, &self.data_dir) {
+            let _ = tx.try_send(StorageWorkerMessage::CleanUpWal {
+                data_dir: data_dir.clone(),
+                database_id: self.id.clone(),
+            });
+        }
+    }
+
     /// Notify the StorageWorker to clean up cached state for this database.
     pub(super) fn notify_storage_worker_shutdown(&self) {
         if let Some(tx) = &self.compaction_tx {

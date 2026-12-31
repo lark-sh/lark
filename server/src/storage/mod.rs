@@ -13,4 +13,6 @@ pub use fsync::{
     yield_if_needed,
 };
 pub use wal::{WalEntry, WalOp, WalReader, WalWriter};
-pub use worker::{CompactionRequest, StorageWorker, StorageWorkerMessage};
+pub use worker::{
+    CompactionRequest, StorageWorker, StorageWorkerMessage, WalRetention, set_wal_retention,
+};

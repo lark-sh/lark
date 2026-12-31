@@ -418,6 +418,7 @@ Every setting is an environment variable; `lark-server` additionally accepts eac
 | `LARK_EVICTION_IDLE_SECS` | `--eviction-idle-secs` | `300` | Idle seconds before a promoted path is evicted back to Sentinel. |
 | `LARK_WAL_SYNC_INTERVAL_MS` | `--wal-sync-interval-ms` | `2000` | How often buffered WAL writes flush to disk. `0` = flush before every write's ACK (synchronous; higher latency). See [Durability](#durability). |
 | `LARK_FSYNC_ON_WAL_FLUSH` | `--fsync-on-wal-flush` | `false` | `fdatasync` each WAL flush (`true`) vs. OS page cache only (`false`). Enable for durability across power loss. See [Durability](#durability). |
+| `LARK_WAL_RETENTION_DAYS` | `--wal-retention-days` | `7` | Days to keep a WAL file after its last write, once it has been compacted into the blob. `off` keeps every file. See [WAL files and disk use](#wal-files-and-disk-use). |
 | `LARK_MAX_SUBSCRIPTIONS_PER_CLIENT` | `--max-subscriptions-per-client` | `10000` | Max distinct listeners one client connection may hold on a database; further `SUBSCRIBE`s are NACKed with `too_many_subscriptions`. |
 | `LARK_MAX_TRANSACTION_OPS` | `--max-transaction-ops` | `1000` | Max operations in one transaction; larger transactions are NACKed with `payload_too_large`. |
 | `LARK_MAX_RULES_LOADS` | `--max-rules-loads` | `1000000` | Max blob paths one request's security rules may load; a request that needs more is denied with `permission_denied` and logged. |
@@ -449,7 +450,11 @@ Because the interval is in-memory buffering (not batching for throughput on a si
 
 #### WAL files and disk use
 
-`lark-server` doesn't delete WAL files. After a file is compacted into the blob, startup no longer reads it, but it stays in the database's `wal/` directory, and `lark-compact` doesn't remove it either. Disk use therefore grows with how much is written to a database, not just with how much data it holds. Allow for that when you size the disk, and alert on free space.
+Once a WAL file has been compacted into the blob, startup no longer reads it. `lark-server` keeps it for 7 days after its last write, then deletes it, after a compaction or when the database is next loaded. Set `LARK_WAL_RETENTION_DAYS` to keep files for longer or shorter, or to `off` to keep them all. A file that isn't in the blob yet is never deleted, however old it is.
+
+The files kept are a safety net for a damaged blob: you can restore a backup and add the WAL files written since. That works as long as your newest backup is younger than the retention period. If something else archives WAL files, set this to `off` or to well over the time that can take.
+
+When you size the disk, allow for a retention period's worth of writes on top of the data itself, and alert on free space.
 
 Don't clear out `wal/` by hand. A database needs every WAL file since its last compaction, and deleting one of those loses writes or stops the database from loading.
 
