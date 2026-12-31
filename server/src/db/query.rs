@@ -20,7 +20,25 @@ pub const MAX_QUERY_LIMIT: i32 = 10_000;
 pub enum QueryError {
     /// Limit value exceeds MAX_QUERY_LIMIT.
     LimitTooLarge(i32),
+    /// Limit value is below zero.
+    LimitNegative(i32),
+    /// Two parameters that can't both apply.
+    Conflict(&'static str, &'static str),
 }
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::LimitTooLarge(n) => write!(
+                f,
+                "Query limit {n} exceeds maximum allowed ({MAX_QUERY_LIMIT})"
+            ),
+            QueryError::LimitNegative(n) => write!(f, "Query limit {n} is negative"),
+            QueryError::Conflict(a, b) => write!(f, "Query can't have both {a} and {b}"),
+        }
+    }
+}
+
 use std::cmp::Ordering;
 
 use crate::db::value::{
@@ -252,21 +270,92 @@ impl QueryParams {
         })
     }
 
+    /// Whether anything here selects or orders children. A tag alone doesn't.
+    pub fn is_query(&self) -> bool {
+        self.order_by.is_some()
+            || self.order_by_child.is_some()
+            || self.limit_to_first.is_some()
+            || self.limit_to_last.is_some()
+            || self.has_start_at()
+            || self.has_start_after()
+            || self.has_end_at()
+            || self.has_end_before()
+            || self.has_equal_to()
+    }
+
+    fn has_start_at(&self) -> bool {
+        self.start_at.is_some() || self.start_at_key.is_some()
+    }
+
+    fn has_start_after(&self) -> bool {
+        self.start_after.is_some() || self.start_after_key.is_some()
+    }
+
+    fn has_end_at(&self) -> bool {
+        self.end_at.is_some() || self.end_at_key.is_some()
+    }
+
+    fn has_end_before(&self) -> bool {
+        self.end_before.is_some() || self.end_before_key.is_some()
+    }
+
+    fn has_equal_to(&self) -> bool {
+        self.equal_to.is_some() || self.equal_to_key.is_some()
+    }
+
+    /// Checks that each limit is from 0 to `MAX_QUERY_LIMIT`, and that no
+    /// parameter overrides another. `to_query` applies one limit, one start and
+    /// one end, or an equalTo and no range, while the rules see everything the
+    /// client sent, so they could approve a query on a part that isn't applied.
+    pub fn check(&self) -> Result<(), QueryError> {
+        let has_start = self.has_start_at() || self.has_start_after();
+        let has_end = self.has_end_at() || self.has_end_before();
+        for (both, a, b) in [
+            (
+                self.limit_to_first.is_some() && self.limit_to_last.is_some(),
+                "limitToFirst",
+                "limitToLast",
+            ),
+            (
+                self.has_start_at() && self.has_start_after(),
+                "startAt",
+                "startAfter",
+            ),
+            (
+                self.has_end_at() && self.has_end_before(),
+                "endAt",
+                "endBefore",
+            ),
+            (
+                self.has_equal_to() && (has_start || has_end),
+                "equalTo",
+                "a range",
+            ),
+        ] {
+            if both {
+                return Err(QueryError::Conflict(a, b));
+            }
+        }
+
+        for n in [self.limit_to_first, self.limit_to_last]
+            .into_iter()
+            .flatten()
+        {
+            if n < 0 {
+                return Err(QueryError::LimitNegative(n));
+            }
+            if n > MAX_QUERY_LIMIT {
+                return Err(QueryError::LimitTooLarge(n));
+            }
+        }
+        Ok(())
+    }
+
     /// Convert to a Query.
     ///
-    /// Returns an error if query parameters exceed safety limits (e.g., limit > 10,000).
+    /// Returns an error if the parameters aren't valid (see `check`).
     pub fn to_query(&self) -> Result<Query, QueryError> {
-        // Validate limits before processing
-        if let Some(n) = self.limit_to_first
-            && n > MAX_QUERY_LIMIT
-        {
-            return Err(QueryError::LimitTooLarge(n));
-        }
-        if let Some(n) = self.limit_to_last
-            && n > MAX_QUERY_LIMIT
-        {
-            return Err(QueryError::LimitTooLarge(n));
-        }
+        self.check()?;
 
         // Determine order by
         let order_by = if let Some(ref child) = self.order_by_child {
@@ -292,13 +381,13 @@ impl QueryParams {
         };
 
         // Determine range
-        let start = if self.start_at.is_some() || self.start_at_key.is_some() {
+        let start = if self.has_start_at() {
             Some(RangeBound {
                 value: self.start_at.clone().unwrap_or(Value::Null),
                 key: self.start_at_key.clone(),
                 inclusive: true,
             })
-        } else if self.start_after.is_some() || self.start_after_key.is_some() {
+        } else if self.has_start_after() {
             Some(RangeBound {
                 value: self.start_after.clone().unwrap_or(Value::Null),
                 key: self.start_after_key.clone(),
@@ -308,13 +397,13 @@ impl QueryParams {
             None
         };
 
-        let end = if self.end_at.is_some() || self.end_at_key.is_some() {
+        let end = if self.has_end_at() {
             Some(RangeBound {
                 value: self.end_at.clone().unwrap_or(Value::Null),
                 key: self.end_at_key.clone(),
                 inclusive: true,
             })
-        } else if self.end_before.is_some() || self.end_before_key.is_some() {
+        } else if self.has_end_before() {
             Some(RangeBound {
                 value: self.end_before.clone().unwrap_or(Value::Null),
                 key: self.end_before_key.clone(),
@@ -324,7 +413,7 @@ impl QueryParams {
             None
         };
 
-        let equal_to = if self.equal_to.is_some() || self.equal_to_key.is_some() {
+        let equal_to = if self.has_equal_to() {
             Some(RangeBound {
                 value: self.equal_to.clone().unwrap_or(Value::Null),
                 key: self.equal_to_key.clone(),

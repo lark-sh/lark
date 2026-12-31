@@ -242,45 +242,16 @@ func TestGetVolatilePathsWithComments(t *testing.T) {
 	}
 }
 
-func TestStripJSONComments(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "no comments",
-			input:    `{"key": "value"}`,
-			expected: `{"key": "value"}`,
-		},
-		{
-			name:     "line comment",
-			input:    "// comment\n{\"key\": \"value\"}",
-			expected: "\n{\"key\": \"value\"}",
-		},
-		{
-			name:     "block comment",
-			input:    "/* comment */{\"key\": \"value\"}",
-			expected: "{\"key\": \"value\"}",
-		},
-		{
-			name:     "comment in string preserved",
-			input:    `{"key": "// not a comment"}`,
-			expected: `{"key": "// not a comment"}`,
-		},
-		{
-			name:     "escaped quote in string",
-			input:    `{"key": "value \"with\" quotes // still string"}`,
-			expected: `{"key": "value \"with\" quotes // still string"}`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := stripJSONComments(tt.input)
-			if result != tt.expected {
-				t.Errorf("stripJSONComments() = %q, want %q", result, tt.expected)
-			}
-		})
+// The server reads rules as JSON5, so the edge has to find volatile paths in
+// anything the server accepts.
+func TestGetVolatilePathsJSON5(t *testing.T) {
+	for name, rules := range map[string]string{
+		"trailing commas": `{"rules": {"cursors": {".volatile": true,},},}`,
+		"unquoted keys":   `{rules: {cursors: {".volatile": true}}}`,
+		"single quotes":   `{'rules': {'cursors': {'.volatile': true}}}`,
+	} {
+		if got := GetVolatilePaths(rules); len(got) != 1 || got[0] != "cursors" {
+			t.Errorf("%s: got %v, want [cursors]", name, got)
+		}
 	}
 }

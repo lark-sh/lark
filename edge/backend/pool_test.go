@@ -2,6 +2,7 @@ package backend
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/rand"
 	"net"
@@ -905,4 +906,66 @@ func TestSendToDeadCoreClosesClientInsteadOfDropping(t *testing.T) {
 	waitFor(t, "client with an undeliverable message to be closed", func() bool {
 		return registry[20].closed.Load()
 	})
+}
+
+// A DISCONNECT that finds the inbox full waits for room, and the client's ID
+// isn't released before that, or before the backend closes.
+func TestDisconnectWaitsForRoomInTheInbox(t *testing.T) {
+	newBackend := func() *Backend {
+		return &Backend{
+			nrCores:      1,
+			clientToCore: map[uint32]int{},
+			inbox:        make(chan *inboxMessage, 1),
+			done:         make(chan struct{}),
+		}
+	}
+
+	b := newBackend()
+	if err := b.SendConnect(7, "p", "d", nil); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	b.Disconnect(7, func() { close(released) })
+	select {
+	case <-released:
+		t.Fatal("released before the DISCONNECT was queued")
+	case <-time.After(20 * time.Millisecond):
+	}
+	if im := <-b.inbox; im.msg.Type != MsgTypeConnect {
+		t.Fatalf("first message: got type %d, want CONNECT", im.msg.Type)
+	}
+	if im := <-b.inbox; im.msg.Type != MsgTypeDisconnect {
+		t.Fatalf("second message: got type %d, want DISCONNECT", im.msg.Type)
+	}
+	<-released
+
+	b = newBackend()
+	if err := b.SendConnect(7, "p", "d", nil); err != nil {
+		t.Fatal(err)
+	}
+	released = make(chan struct{})
+	b.Disconnect(7, func() { close(released) })
+	close(b.done)
+	<-released
+}
+
+// A CONNECT that can't be sent leaves nothing registered.
+func TestFailedConnectRegistersNothing(t *testing.T) {
+	b := &Backend{
+		nrCores:      1,
+		clientToCore: map[uint32]int{},
+		inbox:        make(chan *inboxMessage), // Always full
+		done:         make(chan struct{}),
+	}
+	if err := b.SendConnect(7, "p", "d", nil); err == nil {
+		t.Error("SendConnect should fail when the inbox is full")
+	}
+	b.inbox = make(chan *inboxMessage, 1)
+	b.closed = true
+	if err := b.SendConnect(8, "p", "d", nil); !errors.Is(err, ErrPoolClosed) {
+		t.Errorf("SendConnect on a closed backend: got %v, want ErrPoolClosed", err)
+	}
+	if len(b.clientToCore) != 0 {
+		t.Errorf("clients left registered: %v", b.clientToCore)
+	}
 }

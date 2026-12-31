@@ -413,6 +413,24 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate auth token if provided. This comes before reading the body, so a
+	// request with a bad token is refused without taking in up to 256MB.
+	var authInfo *auth.Info
+	if authToken != "" {
+		var authErr error
+		authInfo, authErr = s.authValidator.ValidateForProject(
+			authToken,
+			project.SecretKey,
+			project.AdminSecretKey,
+			project.FirebaseProjectID,
+		)
+		if authErr != nil {
+			logger.Debug("REST auth validation failed", "error", authErr)
+			s.jsonError(w, http.StatusUnauthorized, "unauthenticated", auth.UserFriendlyError(authErr))
+			return
+		}
+	}
+
 	// Read request body for POST/PUT/PATCH
 	// Limit to 256MB to match Firebase REST API limits
 	var body []byte
@@ -442,23 +460,6 @@ func (s *Server) handleRESTProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if jsonDepth(bodyValue) > maxJSONDepth {
 			s.jsonError(w, http.StatusBadRequest, "bad_request", "Data is nested too deeply")
-			return
-		}
-	}
-
-	// Validate auth token if provided
-	var authInfo *auth.Info
-	if authToken != "" {
-		var authErr error
-		authInfo, authErr = s.authValidator.ValidateForProject(
-			authToken,
-			project.SecretKey,
-			project.AdminSecretKey,
-			project.FirebaseProjectID,
-		)
-		if authErr != nil {
-			logger.Debug("REST auth validation failed", "error", authErr)
-			s.jsonError(w, http.StatusUnauthorized, "unauthenticated", auth.UserFriendlyError(authErr))
 			return
 		}
 	}

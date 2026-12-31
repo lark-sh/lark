@@ -46,7 +46,7 @@ func (db *LocalDB) GetAccountByEmail(ctx context.Context, email string) (*Accoun
 func (db *LocalDB) ListAccounts(ctx context.Context) ([]*Account, error)      { return nil, nil }
 func (db *LocalDB) CreateAccount(ctx context.Context, a *Account) error       { return ErrUnsupported }
 func (db *LocalDB) DeleteAccount(ctx context.Context, accountID string) error { return ErrUnsupported }
-func (db *LocalDB) UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool) error {
+func (db *LocalDB) UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool, keepSessionID string) error {
 	return ErrUnsupported
 }
 func (db *LocalDB) CountAccounts(ctx context.Context) (int, error) { return 0, nil }

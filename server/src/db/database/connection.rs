@@ -117,15 +117,26 @@ impl Database {
         // segment → rejected here, before the two tokenizers can disagree about
         // where the write lands).
         for op in operations {
+            // Every check below goes by this code, so an operation that isn't
+            // one of them can't be skipped by one step and applied by another.
+            if !matches!(op.op.as_str(), "s" | "u" | "d" | "c") {
+                self.record_nacked_write(client_id, request_id);
+                return Some(ServerMessage::nack(
+                    request_id,
+                    error::INVALID_DATA,
+                    "unknown transaction operation",
+                ));
+            }
+
             let check = || -> Result<(), crate::db::KeyError> {
                 crate::db::validate_path(&op.path)?;
                 match (op.op.as_str(), &op.value) {
                     // SET: the value's object keys become storage keys.
-                    ("s" | "set", Some(value)) => validate_value_keys(value)?,
+                    ("s", Some(value)) => validate_value_keys(value)?,
                     // UPDATE: each map key is a relative path appended to op.path
                     // (validate the full landing path), and each update value's
                     // own object keys become storage keys too.
-                    ("u" | "update", Some(Value::Object(map))) => {
+                    ("u", Some(Value::Object(map))) => {
                         for (key, val) in map {
                             let full = format!("{}/{}", op.path.trim_end_matches('/'), key);
                             crate::db::validate_path(&full)?;
@@ -152,11 +163,11 @@ impl Database {
             // Reject ops whose landing path + value nesting would exceed the
             // depth cap (same rule the single-op SET/UPDATE handlers enforce).
             let too_deep = match (op.op.as_str(), &op.value) {
-                ("s" | "set", Some(value)) => {
+                ("s", Some(value)) => {
                     crate::db::path_depth(&op.path) + json_value_depth(value)
                         > crate::db::MAX_PATH_DEPTH
                 }
-                ("u" | "update", Some(Value::Object(map))) => map.iter().any(|(key, val)| {
+                ("u", Some(Value::Object(map))) => map.iter().any(|(key, val)| {
                     let full = format!("{}/{}", op.path.trim_end_matches('/'), key);
                     crate::db::path_depth(&full) + json_value_depth(val) > crate::db::MAX_PATH_DEPTH
                 }),
@@ -167,21 +178,122 @@ impl Database {
             }
         }
 
-        // First, check permissions for all write operations
+        // Validate .value/.priority patterns for all set/update operations
+        for op in operations {
+            match op.op.as_str() {
+                "s" => {
+                    if let Some(ref value) = op.value
+                        && let Err(e) = validate_value_priority(value, &op.path)
+                    {
+                        return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
+                    }
+                }
+                "u" => {
+                    if let Some(Value::Object(map)) = &op.value {
+                        for (key, val) in map {
+                            let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
+                            if let Err(e) = validate_value_priority(val, &child_path) {
+                                return Some(ServerMessage::nack(
+                                    request_id,
+                                    error::INVALID_DATA,
+                                    &e,
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let written = operations.iter().filter(|op| op.op != "c");
+        let written = written.filter_map(|op| Some((op.path.as_str(), op.value.as_ref()?)));
+        if let Some(nack) = self
+            .load_for_increments(client_id, request_id, written)
+            .await
+        {
+            return Some(nack);
+        }
+
+        // Resolve server values and merge the operations, in order, into what
+        // they leave together. The rules check that, for every operation.
+        let mut writes = WriteSet::default();
+        let mut overlap = false;
+        let mut resolved = Vec::with_capacity(operations.len());
+        for op in operations {
+            let mut op = op.clone();
+            let result = match (op.op.as_str(), op.value.take()) {
+                // A JSON null arrives as no value, and means delete.
+                ("s", value) => {
+                    let value = value.unwrap_or(Value::Null);
+                    process_server_values_after(value, &op.path, &writes, &self.tree).map(|value| {
+                        overlap |= writes.set(&op.path, value.clone());
+                        Some(value)
+                    })
+                }
+                ("u", Some(Value::Object(map))) => {
+                    let mut updates = serde_json::Map::new();
+                    let mut failed = None;
+                    for (key, value) in map {
+                        let path = format!("{}/{}", op.path.trim_end_matches('/'), key);
+                        match process_server_values_after(value, &path, &writes, &self.tree) {
+                            Ok(value) => {
+                                overlap |= writes.set(&path, value.clone());
+                                updates.insert(key, value);
+                            }
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    failed.map_or(Ok(Some(Value::Object(updates))), Err)
+                }
+                ("d", _) => {
+                    overlap |= writes.set(&op.path, Value::Null);
+                    Ok(None)
+                }
+                (_, value) => Ok(value),
+            };
+            match result {
+                Ok(value) => op.value = value,
+                Err(e) => {
+                    return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
+                }
+            }
+            resolved.push(op);
+        }
+
+        // Operations that overlap are applied merged. Otherwise a value that a
+        // later operation replaces, and that no rule has checked, would be
+        // logged and sent to subscribers on the way. The merged values have
+        // integer-keyed objects for arrays; ArcValue gives them the shape a read
+        // returns.
+        if overlap {
+            resolved = writes
+                .merged()
+                .into_iter()
+                .map(|(path, value)| TransactionOp {
+                    op: if value.is_null() { "d" } else { "s" }.to_string(),
+                    path,
+                    value: (!value.is_null())
+                        .then(|| ArcValue::from_value(value.clone()).to_value()),
+                    hash: None,
+                })
+                .collect();
+        }
+        let new_data = NewData::from_writes(writes);
+
+        // Check permissions for all write operations
         for op in operations {
             if op.op == "c" {
                 continue; // Conditions don't need write permission
             }
 
-            // Check write permission. Build the appropriate `NewData` for
-            // each op type — SET-style for "s" with a value, UPDATE-style
-            // for "u", and None for "d" (delete).
-            let new_data = match (op.op.as_str(), op.value.clone()) {
-                ("s", Some(v)) => Some(NewData::from_set(op.path.clone(), v)),
-                ("u", Some(Value::Object(map))) => Some(NewData::from_update(op.path.clone(), map)),
-                _ => None,
-            };
-            if !self.can_write(client_id, &op.path, new_data).await {
+            if !self
+                .can_write(client_id, &op.path, Some(new_data.clone()))
+                .await
+            {
                 let auth_summary = self.get_auth_summary(client_id);
                 debug!(
                     "NACK {}: TRANSACTION permission denied at {} for client {} | auth: {}",
@@ -200,25 +312,57 @@ impl Database {
         // Validate all conditions. Promotion is idempotent, so dedup repeated
         // condition paths within the transaction — promoting a path twice is
         // wasted disk work and an avoidable amplification vector (audit M-2).
+        //
+        // A condition's answer says whether a guess at the stored value is
+        // right, so it is a read of its path: it takes the same permission and
+        // the same size limit as one, both checked before anything is loaded.
         let mut promoted: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for op in operations {
             if op.op == "c" {
-                // Promote from blob if needed for accurate condition check.
-                // Use deep promotion so container values are fully loaded —
-                // shallow promotion leaves Sentinel children which would
-                // serialize to null and break value/hash comparisons.
-                if promoted.insert(op.path.as_str())
-                    && let Err(e) = self.promote_path_deep(&op.path).await
-                {
-                    warn!(
-                        "NACK TRANSACTION: promotion failed for condition at {}: {}",
-                        op.path, e
-                    );
-                    return Some(ServerMessage::nack(
-                        request_id,
-                        error::UNAVAILABLE,
-                        &format!("Failed to load data for condition check: {}", e),
-                    ));
+                if promoted.insert(op.path.as_str()) {
+                    if !self.can_read(client_id, &op.path, None).await {
+                        debug!(
+                            "NACK {}: TRANSACTION condition needs read permission at {} for client {} | auth: {}",
+                            self.id,
+                            op.path,
+                            client_id,
+                            self.get_auth_summary(client_id)
+                        );
+                        self.metrics.record_permission_denial();
+                        self.record_nacked_write(client_id, request_id);
+                        return Some(ServerMessage::nack(
+                            request_id,
+                            error::PERMISSION_DENIED,
+                            "read permission denied for condition",
+                        ));
+                    }
+
+                    let is_loaded = self.tree.read().unwrap().node_is_loaded(&op.path)
+                        && !self.has_sentinel_at_or_below(&op.path);
+                    if !is_loaded
+                        && let Some(nack) = self
+                            .nack_oversized_read(client_id, request_id, &op.path)
+                            .await
+                    {
+                        self.record_nacked_write(client_id, request_id);
+                        return Some(nack);
+                    }
+
+                    // Promote from blob if needed for accurate condition check.
+                    // Use deep promotion so container values are fully loaded —
+                    // shallow promotion leaves Sentinel children which would
+                    // serialize to null and break value/hash comparisons.
+                    if let Err(e) = self.promote_path_deep(&op.path).await {
+                        warn!(
+                            "NACK TRANSACTION: promotion failed for condition at {}: {}",
+                            op.path, e
+                        );
+                        return Some(ServerMessage::nack(
+                            request_id,
+                            error::UNAVAILABLE,
+                            &format!("Failed to load data for condition check: {}", e),
+                        ));
+                    }
                 }
 
                 let path = Path::parse(&op.path);
@@ -260,34 +404,6 @@ impl Database {
             }
         }
 
-        // Validate .value/.priority patterns for all set/update operations
-        for op in operations {
-            match op.op.as_str() {
-                "s" | "set" => {
-                    if let Some(ref value) = op.value
-                        && let Err(e) = validate_value_priority(value, &op.path)
-                    {
-                        return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
-                    }
-                }
-                "u" | "update" => {
-                    if let Some(Value::Object(map)) = &op.value {
-                        for (key, val) in map {
-                            let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
-                            if let Err(e) = validate_value_priority(val, &child_path) {
-                                return Some(ServerMessage::nack(
-                                    request_id,
-                                    error::INVALID_DATA,
-                                    &e,
-                                ));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
         // Collect changes for subscriber notifications
         #[allow(clippy::type_complexity)] // (path, key, value, fields) change tuples
         let mut changes: Vec<(
@@ -309,18 +425,11 @@ impl Database {
         // helpers (remove_sentinel_paths_below, track_sentinels_after_write) between writes.
         let mut wal_entries: Vec<(String, String, Option<Value>)> = Vec::new();
         let blob_backed = self.is_blob_backed();
-        for op in operations {
+        for op in resolved {
             let path = Path::parse(&op.path);
             match op.op.as_str() {
-                "s" | "set" => {
-                    // A JSON null arrives as no value, and means delete.
-                    let value = op.value.clone().unwrap_or(Value::Null);
-                    let processed = match process_server_values(value, &op.path, &self.tree) {
-                        Ok((v, _)) => v,
-                        Err(e) => {
-                            return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
-                        }
-                    };
+                "s" => {
+                    let processed = op.value.unwrap_or(Value::Null);
                     // For blob-backed DBs, use set_lazy so intermediate nodes
                     // are Sentinels (not empty Objects). Empty Object intermediates
                     // would lie about being "fully loaded" and cause subsequent
@@ -342,24 +451,8 @@ impl Database {
                         changes.push((op.path.clone(), "set".to_string(), Some(processed), None));
                     }
                 }
-                "u" | "update" => {
-                    if let Some(Value::Object(map)) = &op.value {
-                        let mut processed_map = serde_json::Map::new();
-                        for (key, val) in map {
-                            let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
-                            let processed =
-                                match process_server_values(val.clone(), &child_path, &self.tree) {
-                                    Ok((v, _)) => v,
-                                    Err(e) => {
-                                        return Some(ServerMessage::nack(
-                                            request_id,
-                                            error::INVALID_DATA,
-                                            &e,
-                                        ));
-                                    }
-                                };
-                            processed_map.insert(key.clone(), processed);
-                        }
+                "u" => {
+                    if let Some(Value::Object(processed_map)) = op.value {
                         // For blob-backed DBs, use update_lazy so the merge writes
                         // through Sentinel intermediates instead of clobbering them
                         // into Objects. Subsequent reads will promote on demand.
@@ -398,7 +491,7 @@ impl Database {
                         }
                     }
                 }
-                "d" | "remove" => {
+                "d" => {
                     let changed = !self.tree.read().unwrap().holds(&path, None);
                     self.tree.write().unwrap().remove(&path);
                     // Clear sentinel tracking at and below the deleted path —
@@ -493,9 +586,33 @@ impl Database {
             client_id, self.id
         );
 
-        // Execute disconnect hooks
+        // Run the client's onDisconnect writes. The client stays in
+        // `self.clients` until they are done, because the rules need its auth.
         if let Some(actions) = self.on_disconnect.remove(client_id) {
-            for action in actions {
+            let total = actions.len();
+            let mut skipped = 0;
+            let mut first_skipped = None;
+            for mut action in actions {
+                // Data, rules and auth may all have changed since the write was
+                // registered. One that can't be made now doesn't stop the rest.
+                match self
+                    .prepare_on_disconnect_write(
+                        client_id,
+                        &action.path,
+                        &action.action,
+                        action.value.take(),
+                    )
+                    .await
+                {
+                    Ok(value) => action.value = value,
+                    Err(refusal) => {
+                        skipped += 1;
+                        first_skipped
+                            .get_or_insert_with(|| format!("{}: {}", action.path, refusal));
+                        continue;
+                    }
+                }
+
                 let path = Path::parse(&action.path);
                 match action.action.as_str() {
                     "set" | "s" => {
@@ -586,6 +703,12 @@ impl Database {
                     }
                     _ => {}
                 }
+            }
+            if let Some(first) = first_skipped {
+                warn!(
+                    "{}: skipped {} of {} onDisconnect writes for client {} (first: {})",
+                    self.id, skipped, total, client_id, first
+                );
             }
         }
 

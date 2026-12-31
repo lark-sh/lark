@@ -473,31 +473,23 @@ func peekTokenHeader(tokenString string) (string, string, error) {
 	return alg, kid, nil
 }
 
-// reservedClaims lists JWT and Firebase-reserved claim names that should NOT be
-// included in custom claims extraction. These are standard/reserved fields.
-var reservedClaims = map[string]bool{
-	// Standard JWT claims (RFC 7519)
-	"iss": true, "sub": true, "aud": true, "exp": true,
-	"iat": true, "nbf": true, "jti": true,
-	// Firebase-specific claims
-	"auth_time": true, "firebase": true, "user_id": true,
-	"email": true, "email_verified": true,
-	"name": true, "picture": true, "phone_number": true,
-}
-
-// findRootClaims extracts custom claims from the root level of a JWT payload.
-// Firebase ID Tokens have custom claims at the root level (not nested in a "claims" object).
-// This function filters out reserved JWT and Firebase-specific fields, returning only
-// the custom claims that were set via setCustomUserClaims() or through Custom Token claims.
-//
-// Example: If a token has {"sub": "user1", "iss": "...", "is_admin": true, "role": "gm"},
-// this returns {"is_admin": true, "role": "gm"}.
-func findRootClaims(payload map[string]any) map[string]any {
-	claims := make(map[string]any)
+// idTokenClaims returns what rules see as auth.token for a Firebase ID token:
+// everything in its payload, custom claims included, since those sit at the
+// root of the payload next to the standard ones. The fields of the nested
+// "firebase" object are also available at the top level.
+func idTokenClaims(payload map[string]any, firebase FirebaseInfo) map[string]any {
+	claims := make(map[string]any, len(payload)+3)
 	for key, value := range payload {
-		if !reservedClaims[key] {
-			claims[key] = value
-		}
+		claims[key] = value
+	}
+	if firebase.SignInProvider != "" {
+		claims["sign_in_provider"] = firebase.SignInProvider
+	}
+	if len(firebase.Identities) > 0 {
+		claims["identities"] = firebase.Identities
+	}
+	if firebase.Tenant != "" {
+		claims["tenant"] = firebase.Tenant
 	}
 	return claims
 }

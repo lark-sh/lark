@@ -23,6 +23,7 @@ mod evaluator;
 pub mod expr;
 mod parser;
 mod snapshot;
+mod write_set;
 
 pub use evaluator::{Evaluator, RulesContext, default_rules};
 pub use parser::{CompiledExpr, RuleNode, RuleSet, parse_path};
@@ -30,6 +31,7 @@ pub use snapshot::{
     AuthInfo, EmptyTree, LazySnapshot, NeedsPromotion, NeedsPromotions, NewData, Snapshot,
     TreeGetter,
 };
+pub use write_set::WriteSet;
 
 /// Parse rules from a JSON value.
 pub fn parse_rules(rules_json: &serde_json::Value) -> Result<RuleSet, String> {

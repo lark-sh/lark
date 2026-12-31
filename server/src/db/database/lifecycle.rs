@@ -11,7 +11,7 @@ impl Database {
 
     /// Create a new database.
     pub fn new(id: String, project_id: String, ephemeral: bool) -> Self {
-        let (inbox_sender, inbox) = local_channel::new_bounded(INBOX_CHANNEL_SIZE);
+        let (inbox_sender, inbox) = local_channel::new_unbounded();
 
         let tree = Arc::new(RwLock::new(Tree::new()));
         let pure_database_id = Self::extract_pure_database_id(&id);
@@ -58,6 +58,7 @@ impl Database {
             promotion_stats: PromotionStats::new(),
             write_rate_limiter: WriteRateLimiter::new(),
             max_rules_loads: max_rules_loads(),
+            wal_sync_interval: Duration::from_millis(wal_sync_interval_ms()),
         }
     }
 
@@ -66,7 +67,7 @@ impl Database {
     /// Note: The WAL writer is initialized asynchronously in `run()` after disk loading,
     /// since it requires async I/O to avoid blocking other databases on the core.
     pub fn new_with_persistence(id: String, project_id: String, data_dir: PathBuf) -> Self {
-        let (inbox_sender, inbox) = local_channel::new_bounded(INBOX_CHANNEL_SIZE);
+        let (inbox_sender, inbox) = local_channel::new_unbounded();
 
         let tree = Arc::new(RwLock::new(Tree::new()));
         let pure_database_id = Self::extract_pure_database_id(&id);
@@ -112,6 +113,7 @@ impl Database {
             promotion_stats: PromotionStats::new(),
             write_rate_limiter: WriteRateLimiter::new(),
             max_rules_loads: max_rules_loads(),
+            wal_sync_interval: Duration::from_millis(wal_sync_interval_ms()),
         }
     }
 

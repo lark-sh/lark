@@ -1,4 +1,6 @@
 use super::*;
+use crate::storage::WalEntry;
+use crate::storage::fsync::test_disk;
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -109,20 +111,20 @@ fn test_path_overlaps_pattern() {
     ));
 }
 
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
+pub(super) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let local_ex = glommio::LocalExecutor::default();
     local_ex.run(f)
 }
 
 // Mock connection for testing
-struct MockConnection {
+pub(super) struct MockConnection {
     messages: Arc<Mutex<Vec<Vec<u8>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockConnection {
     #[allow(clippy::type_complexity)] // test helper: (conn, captured-writes)
-    fn new() -> (Arc<Self>, Arc<Mutex<Vec<Vec<u8>>>>) {
+    pub(super) fn new() -> (Arc<Self>, Arc<Mutex<Vec<Vec<u8>>>>) {
         let messages = Arc::new(Mutex::new(Vec::new()));
         let conn = Arc::new(Self {
             messages: messages.clone(),
@@ -531,6 +533,218 @@ fn test_on_disconnect_caps_per_client() {
             .await
             .expect("resp");
         assert_eq!(resp.error.as_deref(), Some(error::PAYLOAD_TOO_LARGE));
+    })
+}
+
+fn on_disconnect_msg(action: &str, path: &str, value: Option<Value>) -> ClientMessage {
+    ClientMessage {
+        op: op::ON_DISCONNECT.to_string(),
+        path: Some(path.to_string()),
+        action: Some(action.to_string()),
+        value,
+        request_id: Some("r1".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Registers an onDisconnect write for `client1` and expects it to be accepted.
+async fn register_on_disconnect(db: &mut Database, action: &str, path: &str, value: Option<Value>) {
+    let resp = db
+        .handle_on_disconnect("client1", &on_disconnect_msg(action, path, value))
+        .await
+        .expect("resp");
+    assert!(
+        resp.nack.is_none(),
+        "{} should be accepted: {:?}",
+        path,
+        resp
+    );
+}
+
+#[test]
+fn test_on_disconnect_checks_rules_again_when_it_fires() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                "mine": {"$uid": {".write": "auth.uid === $uid"}},
+                "room": {".write": "root.child('open').val() === true"},
+                "open": {".write": true},
+                "log": {".write": true},
+            }}))
+            .unwrap(),
+        );
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", Some(authed("alice")), "conn1", conn);
+        db.tree.write().unwrap().set_str("/open", json!(true));
+
+        register_on_disconnect(&mut db, "s", "/mine/alice", Some(json!("bye"))).await;
+        register_on_disconnect(&mut db, "u", "/room", Some(json!({"left": true}))).await;
+        register_on_disconnect(&mut db, "s", "/log", Some(json!("still runs"))).await;
+
+        // The client signs in as somebody else, and the room closes.
+        db.handle_auth_update("client1", Some(authed("bob"))).await;
+        db.tree.write().unwrap().set_str("/open", json!(false));
+        db.handle_disconnect("client1").await;
+
+        let get = |path: &str| db.tree.read().unwrap().get_value_str(path);
+        assert_eq!(get("/mine/alice"), None, "refused: the uid changed");
+        assert_eq!(get("/room"), None, "refused: the room closed");
+        assert_eq!(get("/log"), Some(json!("still runs")));
+        assert!(db.clients.is_empty() && db.on_disconnect.is_empty());
+    })
+}
+
+#[test]
+fn test_on_disconnect_rules_see_the_auth_and_value_of_the_moment() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                "count": {
+                    ".write": "auth.uid === 'alice'",
+                    ".validate": "newData.isNumber() && newData.val() <= 10"
+                },
+                "seen": {".write": true, ".validate": "newData.isNumber()"},
+            }}))
+            .unwrap(),
+        );
+        for (count, expected) in [(4, 9), (8, 8)] {
+            let (conn, _messages) = MockConnection::new();
+            db.add_client_internal("client1", Some(authed("alice")), "conn1", conn);
+            db.tree.write().unwrap().set_str("/count", json!(0));
+
+            // The rules judge the number, not the placeholder standing in for it.
+            let increment = json!({".sv": {"increment": 5}});
+            register_on_disconnect(&mut db, "s", "/count", Some(increment)).await;
+            let timestamp = json!({".sv": "timestamp"});
+            register_on_disconnect(&mut db, "s", "/seen", Some(timestamp)).await;
+
+            // 4 + 5 is within the limit when the write fires, 8 + 5 isn't.
+            db.tree.write().unwrap().set_str("/count", json!(count));
+            db.handle_disconnect("client1").await;
+            assert_eq!(
+                db.tree.read().unwrap().get_value_str("/count"),
+                Some(json!(expected))
+            );
+        }
+    })
+}
+
+#[test]
+fn test_on_disconnect_refuses_an_unknown_server_value() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let msg = on_disconnect_msg("s", "/a", Some(json!({".sv": "nonsense"})));
+        let resp = db.handle_on_disconnect("client1", &msg).await.unwrap();
+        assert_eq!(resp.error.as_deref(), Some(error::INVALID_DATA));
+    })
+}
+
+#[test]
+fn test_on_disconnect_set_null_removes_the_data() {
+    // A null value reaches the database as no value at all.
+    block_on(async {
+        let raw = br#"{"t":"d","d":{"r":1,"a":"o","b":{"p":"/online/me","d":null}}}"#;
+        let mut adapter = crate::transport::firebase_adapter::FirebaseAdapter::new("p", "h");
+        adapter.set_joined();
+        let (msg, _) = adapter.handle_incoming_frame(raw).unwrap();
+        let msg = msg.unwrap();
+
+        let (mut db, _temp_dir) =
+            make_blob_backed_db(json!({"online": {"me": true, "you": true}})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let resp = db.handle_on_disconnect("client1", &msg).await.unwrap();
+        assert!(resp.nack.is_none());
+        db.handle_disconnect("client1").await;
+
+        db.promote_path_deep("/online").await.unwrap();
+        assert_eq!(
+            db.tree.read().unwrap().get_value_str("/online"),
+            Some(json!({"you": true}))
+        );
+    })
+}
+
+#[test]
+fn test_on_disconnect_increment_adds_to_data_not_in_memory() {
+    block_on(async {
+        let (mut db, _temp_dir) = make_blob_backed_db(json!({"visits": 100, "u": {"n": 7}})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let increment = json!({".sv": {"increment": 1}});
+        register_on_disconnect(&mut db, "s", "/visits", Some(increment.clone())).await;
+        register_on_disconnect(&mut db, "u", "/u", Some(json!({"n": increment}))).await;
+        force_evict(&mut db, "/visits");
+        force_evict(&mut db, "/u");
+        db.handle_disconnect("client1").await;
+
+        let get = |path: &str| db.tree.read().unwrap().get_value_str(path);
+        assert_eq!(get("/visits"), Some(json!(101)));
+        assert_eq!(get("/u/n"), Some(json!(8)));
+    })
+}
+
+#[test]
+fn test_events_escape_quotes_and_backslashes_in_paths() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                ".read": true, ".write": true, "live": {".volatile": true}
+            }}))
+            .unwrap(),
+        );
+        let (conn, messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let (writer_conn, _writer_messages) = MockConnection::new();
+        db.add_client_internal("writer", None, "conn2", writer_conn);
+
+        let key = r#"a","p":"b\c"#;
+        for (base, tagged) in [("room", false), ("list", true), ("live", false)] {
+            let path = format!("/{}/{}", base, key);
+            let mut subscribe = ClientMessage {
+                op: "sb".to_string(),
+                path: Some(path.clone()),
+                request_id: Some("s".to_string()),
+                ..Default::default()
+            };
+            if tagged {
+                subscribe.order_by = Some("key".to_string());
+                subscribe.limit_to_last = Some(5);
+                subscribe.tag = Some(9);
+            }
+            let refused = db.handle_subscribe("client1", &subscribe).await;
+            assert!(refused.is_none_or(|r| r.nack.is_none()), "{}", path);
+            messages.lock().unwrap().clear();
+
+            let write = ClientMessage {
+                op: "s".to_string(),
+                path: Some(format!("{}/{}", path, key)),
+                value: Some(json!("hi")),
+                request_id: Some(format!("write-{}", base)),
+                ..Default::default()
+            };
+            let resp = db.handle_set("writer", &write).await.expect("resp");
+            assert!(resp.nack.is_none(), "{:?}", resp);
+            db.flush_volatile_fast();
+            db.flush_volatile_slow();
+
+            let sent = messages.lock().unwrap().clone();
+            assert!(!sent.is_empty(), "no event for {}", path);
+            for bytes in sent {
+                let event: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|e| panic!("{}: {}", e, String::from_utf8_lossy(&bytes)));
+                assert_eq!(event["sp"], json!(path));
+                let named = event["p"] == json!(format!("/{}", key))
+                    || event["v"].get(format!("/{}", key)).is_some()
+                    || event["v"].get(key).is_some();
+                assert!(named, "the key is missing from {}", event);
+            }
+        }
     })
 }
 
@@ -1334,7 +1548,7 @@ fn test_init_wal_writer_returns_true_for_valid_dir() {
 
 /// Helper: create a blob-backed database with known data in the blob.
 /// Returns (db, _temp_dir) — keep _temp_dir alive for the test duration.
-async fn make_blob_backed_db(data: Value) -> (Database, tempfile::TempDir) {
+pub(super) async fn make_blob_backed_db(data: Value) -> (Database, tempfile::TempDir) {
     use tempfile::TempDir;
 
     let temp_dir = TempDir::new().unwrap();
@@ -4185,5 +4399,139 @@ fn test_update_above_view_patches_without_loading_it() {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["ev"], json!("put"));
         assert_eq!(sent[0]["v"], json!({"hp": 3}));
+    })
+}
+
+// =============================================================================
+// WAL failures
+// =============================================================================
+
+/// A disk with only so many bytes left, until this is dropped.
+struct FullDisk;
+impl FullDisk {
+    fn with_room(room: usize) -> Self {
+        test_disk::set_room(Some(room));
+        Self
+    }
+}
+impl Drop for FullDisk {
+    fn drop(&mut self) {
+        test_disk::set_room(None);
+    }
+}
+
+/// The last message `client` was sent, as JSON.
+fn last_message(messages: &Arc<Mutex<Vec<Vec<u8>>>>) -> Value {
+    let messages = messages.lock().unwrap();
+    serde_json::from_slice(messages.last().expect("no message")).unwrap()
+}
+
+async fn wal_paths(dir: &std::path::Path) -> Vec<String> {
+    let entries = WalReader::new(&dir.join("wal")).read_all().await.unwrap();
+    entries.into_iter().map(|e| e.path).collect()
+}
+
+#[test]
+fn test_strict_mode_nacks_a_write_the_disk_refused() {
+    block_on(async {
+        let (mut db, temp_dir) = make_blob_backed_db(json!({"n": 1})).await;
+        db.wal_sync_interval = Duration::ZERO;
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                ".read": true, ".write": true, "live": {".volatile": true}
+            }}))
+            .unwrap(),
+        );
+        let (conn, writer) = MockConnection::new();
+        db.add_client_internal("writer", None, "conn1", conn);
+        let (conn, listener) = MockConnection::new();
+        db.add_client_internal("listener", None, "conn2", conn);
+        let subscribe = write_msg("sb", "/n", None, "s1");
+        db.handle_protocol_message("listener", subscribe).await;
+        db.promote_path("/n").await.unwrap();
+
+        let increment = || write_msg("s", "/n", Some(json!({".sv": {"increment": 1}})), "w1");
+        let disk = FullDisk::with_room(4);
+        db.handle_protocol_message("writer", increment()).await;
+        let answer = last_message(&writer);
+        assert_eq!(answer["n"], json!("w1"), "{}", answer);
+        assert_eq!(answer["e"], json!(error::UNAVAILABLE));
+
+        // The listener was told, and reads agree with what it was told.
+        assert_eq!(last_message(&listener)["v"], json!(2));
+        db.handle_protocol_message("writer", write_msg("o", "/n", None, "r1"))
+            .await;
+        let answer = last_message(&writer);
+        assert_eq!((&answer["oc"], &answer["ov"]), (&json!("r1"), &json!(2)));
+
+        // Volatile writes don't go to disk, so they are still accepted.
+        db.handle_protocol_message("writer", write_msg("s", "/live/x", Some(json!(1)), "w2"))
+            .await;
+        assert_eq!(last_message(&writer)["a"], json!("w2"));
+
+        // Sent again under its ID, the write is refused until it is on disk, and
+        // is never applied twice.
+        db.handle_protocol_message("writer", increment()).await;
+        assert_eq!(last_message(&writer)["n"], json!("w1"));
+        drop(disk);
+        db.try_recover_wal().await;
+        assert!(!db.is_wal_failed());
+        db.handle_protocol_message("writer", increment()).await;
+        assert_eq!(last_message(&writer)["a"], json!("w1"));
+        assert_eq!(db.tree.read().unwrap().get_value_str("/n"), Some(json!(2)));
+        assert_eq!(wal_paths(temp_dir.path()).await, ["/n"]);
+    })
+}
+
+#[test]
+fn test_wal_recovery_leaves_nothing_of_its_own_in_the_database() {
+    block_on(async {
+        let (mut db, temp_dir) = make_blob_backed_db(json!({"n": 1})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("c", None, "conn1", conn);
+
+        let disk = FullDisk::with_room(10);
+        db.handle_set("c", &write_msg("s", "/a", Some(json!("kept")), "w1"))
+            .await;
+        db.sync_wal().await;
+        assert!(db.is_wal_failed());
+        for _ in 0..3 {
+            db.try_recover_wal().await;
+            assert!(db.is_wal_failed(), "the disk is still full");
+        }
+        drop(disk);
+        db.try_recover_wal().await;
+        assert!(!db.is_wal_failed());
+
+        db.handle_set("c", &write_msg("s", "/b", Some(json!("after")), "w2"))
+            .await;
+        db.sync_wal().await;
+        assert_eq!(wal_paths(temp_dir.path()).await, ["/a", "/b"]);
+
+        let mut reloaded = Database::new_with_persistence(
+            "test/evict".to_string(),
+            "test".to_string(),
+            temp_dir.path().to_path_buf(),
+        );
+        reloaded.load_from_disk().await.unwrap();
+        reloaded.promote_path_deep("/").await.unwrap();
+        assert_eq!(
+            reloaded.tree.read().unwrap().get_value_str("/"),
+            Some(json!({"a": "kept", "b": "after", "n": 1}))
+        );
+    })
+}
+
+#[test]
+fn test_a_stopped_database_closes_its_clients() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.fatal_error = true;
+        let handle = db.handle();
+        let (conn, _messages) = MockConnection::new();
+        let closed = conn.closed.clone();
+        handle.add_client("c".to_string(), None, "conn1".to_string(), conn);
+        db.run().await;
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
     })
 }

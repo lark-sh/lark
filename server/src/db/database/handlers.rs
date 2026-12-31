@@ -1,6 +1,65 @@
 use super::*;
 
 impl Database {
+    /// Loads the stored values that `writes`, each a path and what is written
+    /// there, increment. An increment adds to the value in memory, and one that
+    /// isn't loaded would count as 0. Returns the NACK to send if they can't be
+    /// loaded.
+    ///
+    /// This is ahead of the permission check, which needs the sums, so the
+    /// number of loads is capped, at the most operations a transaction may have.
+    pub(super) async fn load_for_increments<'a>(
+        &mut self,
+        client_id: &str,
+        request_id: &str,
+        writes: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ) -> Option<ServerMessage> {
+        if !self.is_blob_backed() {
+            return None;
+        }
+        let mut increments = Vec::new();
+        for (path, value) in writes {
+            if has_increment(value) {
+                increment_paths(value, path, &mut increments);
+            }
+        }
+        {
+            let tree = self.tree.read().unwrap();
+            increments.retain(|path| !tree.node_is_loaded(path));
+        }
+        if increments.is_empty() {
+            return None;
+        }
+
+        let max = max_transaction_ops();
+        if increments.len() > max {
+            warn!(
+                "NACK {}: request increments {} values that aren't loaded, exceeds cap {}",
+                self.id,
+                increments.len(),
+                max
+            );
+            self.record_nacked_write(client_id, request_id);
+            return Some(ServerMessage::nack(
+                request_id,
+                error::PAYLOAD_TOO_LARGE,
+                &format!("request exceeds {} increments of unloaded data", max),
+            ));
+        }
+        if !self
+            .load_for_rules("increment", "request", increments, &mut 0)
+            .await
+        {
+            self.record_nacked_write(client_id, request_id);
+            return Some(ServerMessage::nack(
+                request_id,
+                error::UNAVAILABLE,
+                "Failed to load data for increment",
+            ));
+        }
+        None
+    }
+
     pub(super) async fn handle_set(
         &mut self,
         client_id: &str,
@@ -81,6 +140,15 @@ impl Database {
             }
             self.record_nacked_write(client_id, request_id);
             return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
+        }
+
+        // A volatile path stores nothing, so it has nothing to load.
+        if !volatile
+            && let Some(nack) = self
+                .load_for_increments(client_id, request_id, [(path_str, &value)])
+                .await
+        {
+            return Some(nack);
         }
 
         // Process server values (like {".sv": "timestamp"} or {".sv": {"increment": 10}})
@@ -355,6 +423,19 @@ impl Database {
             }
         }
 
+        // An update that isn't an object was refused above.
+        if !volatile
+            && let Some(nack) = self
+                .load_for_increments(
+                    client_id,
+                    request_id,
+                    msg.value.as_ref().map(|value| (path_str, value)),
+                )
+                .await
+        {
+            return Some(nack);
+        }
+
         // Process server values for each update value
         let mut processed_updates = serde_json::Map::new();
         for (key, value) in updates {
@@ -370,33 +451,29 @@ impl Database {
         }
         let updates = processed_updates;
 
-        // No eager `promote_path` — `can_write` builds a `NewData::Update`
+        // No eager `promote_path` — `can_write` gets a `NewData`
         // and the rules engine constructs `LazyUpdateSnapshot`s on demand.
         // Anything a rule actually reads (`data.*`, sibling-of-write under
         // `newData.*`) goes through `NeedsPromotion` and the retry loop
         // loads exactly that path. Untouched siblings are never fetched.
 
-        // First, check at the UPDATE path level with `NewData::Update` —
-        // the snapshot will be built lazily over (tree, path, updates).
+        // First, check at the UPDATE path level. The snapshots are built lazily
+        // over the tree and the whole update.
+        let new_data = NewData::from_update(path_str.to_string(), updates.clone());
         let update_path_allowed = self
-            .can_write(
-                client_id,
-                path_str,
-                Some(NewData::from_update(path_str.to_string(), updates.clone())),
-            )
+            .can_write(client_id, path_str, Some(new_data.clone()))
             .await;
 
         if !update_path_allowed {
             // Parent rule didn't grant access, check each child path individually
-            // (Firebase allows children to grant their own access even if parent denies)
-            for (key, value) in &updates {
+            // (Firebase allows children to grant their own access even if parent denies).
+            // Each is checked against what the whole update leaves, so keys that
+            // are only valid together pass and keys that break a rule together
+            // don't.
+            for key in updates.keys() {
                 let child_path = format!("{}/{}", path_str.trim_end_matches('/'), key);
                 if !self
-                    .can_write(
-                        client_id,
-                        &child_path,
-                        Some(NewData::from_set(child_path.clone(), value.clone())),
-                    )
+                    .can_write(client_id, &child_path, Some(new_data.clone()))
                     .await
                 {
                     let auth_summary = self.get_auth_summary(client_id);

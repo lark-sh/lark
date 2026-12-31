@@ -4,6 +4,7 @@
 //! Snapshot provides eager access for pre-materialized values (used for newData).
 
 use super::expr::{OBJECT_SENTINEL_MARKER, Snapshot as SnapshotTrait};
+use super::write_set::{WriteNode, WriteSet, Written};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,8 +56,8 @@ pub trait TreeGetter: Send + Sync {
     /// This materializes the value (creates JsonValue from the tree).
     fn get_value(&self, path: &str) -> Option<JsonValue>;
 
-    /// Returns the raw node value at path without deep-copying children.
-    /// For objects, can be used to check type/existence.
+    /// Returns the raw node value at path without deep-copying children: a
+    /// container can come back with none. Used to check type.
     fn get_node_value(&self, path: &str) -> Option<JsonValue>;
 
     /// Returns true if a node exists at the given path.
@@ -64,6 +65,19 @@ pub trait TreeGetter: Send + Sync {
 
     /// Returns true if the node at path has a child with the given name.
     fn node_has_child(&self, path: &str, child_name: &str) -> bool;
+
+    /// Returns true if data at the path outlives deleting its children that
+    /// `deleted` is true for: it is a primitive, or a container with another
+    /// child. Asks for a child that isn't loaded if the answer depends on it.
+    /// The default says any data does.
+    fn outlives_deleting(
+        &self,
+        path: &str,
+        deleted: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, NeedsPromotion> {
+        let _ = deleted;
+        Ok(self.node_exists(path))
+    }
 
     /// Returns true if a node has been loaded at this path — even if it's Null.
     /// This distinguishes "not loaded yet" (false) from "loaded and empty" (true).
@@ -456,49 +470,28 @@ impl SnapshotTrait for Snapshot {
     }
 }
 
-/// LazyUpdateSnapshot is the `newData` view for an UPDATE operation.
+/// LazyUpdateSnapshot is the `newData` view of a write.
 ///
-/// It overlays the in-memory `updates` map onto the live tree without
-/// materializing the merge. Field accesses resolve to one of three regions:
+/// It lays the request's `WriteSet` over the live tree without materializing
+/// the merge. What `view_path` holds comes from one of three places:
 ///
-/// 1. **Inside an update path**: `view_path` is at or below
-///    `base_path/<update_key>` — value comes from the `updates` map (no
-///    tree access).
-/// 2. **At or above `base_path` (overlay region)**: `view_path` covers
-///    `base_path` — children are the union of tree-children-at-`view_path`
-///    and the next segment of any update path. Container reads return the
-///    object marker; descending takes you back into
-///    one of the three regions.
-/// 3. **Outside the update region**: tree-only — same semantics as
-///    `LazySnapshot`. Returns `NeedsPromotion` if data isn't loaded.
+/// 1. **A written value**, when `view_path` is at or inside one. The tree isn't
+///    read.
+/// 2. **Both**, when something is written below `view_path`: it is a container
+///    with the tree's children and the written ones. Reading it as a value
+///    gives the object marker; descending ends in one of the three cases.
+/// 3. **The tree**, when no write reaches `view_path`. Returns `NeedsPromotion`
+///    if the data isn't loaded, as `LazySnapshot` does.
+///
+/// Empty containers aren't stored, so one that loses its last child is gone,
+/// and so is one above it that held nothing else.
 ///
 /// Path convention: empty string == root. Non-root paths have a leading
 /// "/" (`"/a/b"`). Matches the convention used by `LazySnapshot`.
-///
-/// # Known limitation: empty-container pruning is not modeled
-///
-/// Lark prunes empty containers — after a write, a container with no
-/// non-null leaves is removed (see `prune_empty_parents` in `db/tree.rs`).
-/// `exists()` and `has_child()` here do **not** account for that
-/// pruning. Concretely: if the tree has only `/foo/bar` and the UPDATE
-/// is `{"foo/bar": null}`, the post-write tree would have `/foo` pruned
-/// (now empty), but `newData.foo.exists()` and `newData.has_child("foo")`
-/// will still report `true` because they only check exact-match deletes
-/// at the immediate child level, not recursive emptiness.
-///
-/// This is a Firebase-semantics gap. The fix needs:
-///   - a `TreeGetter::node_children(path)` method to enumerate tree
-///     children, and
-///   - a recursive `exists()` that descends through children and stops
-///     at the first surviving (non-deleted) leaf.
 #[derive(Clone)]
 pub struct LazyUpdateSnapshot {
     tree: Arc<dyn TreeGetter>,
-    /// The path the UPDATE is targeted at.
-    base_path: Arc<str>,
-    /// The UPDATE's key/value map. Keys may contain '/' (multi-path).
-    /// `Arc<Map>` so cheap to clone when constructing child snapshots.
-    updates: Arc<serde_json::Map<String, JsonValue>>,
+    writes: Arc<WriteSet>,
     /// The path being snapshotted. Always absolute (or empty for root).
     view_path: String,
 }
@@ -506,38 +499,39 @@ pub struct LazyUpdateSnapshot {
 impl std::fmt::Debug for LazyUpdateSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LazyUpdateSnapshot")
-            .field("base_path", &self.base_path)
             .field("view_path", &self.view_path)
-            .field("update_keys", &self.updates.keys().collect::<Vec<_>>())
+            .field("writes", &self.writes)
             .finish()
     }
 }
 
-/// What region the snapshot's `view_path` falls in relative to the
-/// `(base_path, updates)` overlay.
-#[derive(Debug)]
-enum UpdateRegion<'a> {
-    /// `view_path` is exactly at the leaf of an update path.
-    AtUpdateLeaf { value: &'a JsonValue },
-    /// `view_path` is strictly inside an update value: trailing path
-    /// remains to descend into `value`.
-    InsideUpdateValue {
-        value: &'a JsonValue,
-        trailing: &'a str,
-    },
-    /// `view_path` is in the "overlay region" — at, above, or
-    /// alongside `base_path`. The merged view is the tree at `view_path`
-    /// plus whatever the updates contribute via paths underneath.
-    Overlay,
-    /// `view_path` is unrelated to the overlay. Tree-only.
-    TreeOnly,
+/// What a write leaves at a snapshot's `view_path`.
+enum ViewValue {
+    /// Nothing, or a value over `MAX_VAL_SIZE`.
+    Missing,
+    /// A container that isn't materialized: it is, or is merged with, data in
+    /// the tree. `val()` returns the object marker for it, which is a string,
+    /// so type checks go by this and not by what `val()` returns.
+    Container,
+    /// A primitive, or an object that comes whole from the write.
+    Value(JsonValue),
+}
+
+impl ViewValue {
+    fn of(value: Option<&JsonValue>) -> Self {
+        match value {
+            Some(v) if !v.is_null() && estimate_size(v, 0, MAX_VAL_SIZE) <= MAX_VAL_SIZE => {
+                ViewValue::Value(v.clone())
+            }
+            _ => ViewValue::Missing,
+        }
+    }
 }
 
 impl LazyUpdateSnapshot {
-    /// Creates a snapshot at a specific `view_path`. Used by the rules
-    /// engine via `NewData::snapshot_at` to materialize ancestor or
-    /// descendant snapshots without materializing the merge.
-    pub fn with_view_path(
+    /// The view of an update of `updates` at `base_path`.
+    #[cfg(test)]
+    fn with_view_path(
         tree: Arc<dyn TreeGetter>,
         base_path: String,
         updates: Arc<serde_json::Map<String, JsonValue>>,
@@ -545,79 +539,94 @@ impl LazyUpdateSnapshot {
     ) -> Self {
         Self {
             tree,
-            base_path: Arc::from(normalize_path(&base_path)),
-            updates,
-            view_path: normalize_path(&view_path).to_string(),
+            writes: NewData::from_update(base_path, (*updates).clone()).writes,
+            view_path: normalize_path(&view_path),
         }
     }
 
-    /// Build the absolute path of an update entry. e.g. `base="/a"`,
-    /// `key="b/c"` → `"/a/b/c"`. `base="" or "/"` is root.
-    fn full_update_path(&self, update_key: &str) -> String {
-        let key = update_key.trim_matches('/');
-        let base = self.base_path.as_ref();
-        if base.is_empty() || base == "/" {
-            if key.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", key)
+    /// Resolves what the write leaves at `view_path`.
+    fn view_value(&self) -> Result<ViewValue, NeedsPromotion> {
+        match self.writes.at(&self.view_path) {
+            // Written values are in memory and bounded by the write payload, so
+            // they are returned as they are: `newData.hasChildren()` sees an
+            // actual Object there.
+            Written::Value(value) => Ok(ViewValue::of(value)),
+            // Something lands below view_path, so it holds a container whatever
+            // the tree has there. Rules that look at its children use
+            // `child(name)` and `has_child(name)`, which don't materialize it.
+            Written::Below(node) if node.leaves_data() => Ok(ViewValue::Container),
+            // Only deletes land below view_path, so what is there stays, unless
+            // they delete all of it. A primitive has no children to lose.
+            Written::Below(node) if !self.outlives_deletes(&self.view_path, node)? => {
+                Ok(ViewValue::Missing)
             }
-        } else if key.is_empty() {
-            base.to_string()
-        } else {
-            format!("{}/{}", base, key)
+            Written::Below(_) | Written::Untouched => {
+                self.check_tree_promotion(&self.view_path)?;
+                Ok(match self.tree.get_node_value(&self.view_path) {
+                    Some(v) if v.is_object() || v.is_array() => ViewValue::Container,
+                    v => ViewValue::of(v.as_ref()),
+                })
+            }
         }
     }
 
-    /// Classify `view_path` relative to the overlay.
-    ///
-    /// Walks every update entry — O(updates.len() * avg_key_depth). For
-    /// the multi-path PATCH workloads this is small (a handful of keys);
-    /// if it ever grows we can index by first segment.
-    fn region(&self) -> UpdateRegion<'_> {
-        let view = self.view_path.as_str();
-
-        // Check whether `view` lands inside one of the update paths.
-        for (key, value) in self.updates.iter() {
-            let full = self.full_update_path(key);
-            if view == full {
-                return UpdateRegion::AtUpdateLeaf { value };
-            }
-            if let Some(trailing) = view.strip_prefix(&full).and_then(|t| t.strip_prefix('/')) {
-                return UpdateRegion::InsideUpdateValue { value, trailing };
+    /// Whether the writes leave data at `path`.
+    fn exists_at(&self, path: &str) -> Result<bool, NeedsPromotion> {
+        match self.writes.at(path) {
+            Written::Value(value) => Ok(value.is_some()),
+            // The writes are asked first, so a write's ancestors resolve
+            // without tree access.
+            Written::Below(node) => Ok(node.leaves_data() || self.outlives_deletes(path, node)?),
+            Written::Untouched => {
+                self.check_tree_promotion(path)?;
+                Ok(self.tree.node_exists(path))
             }
         }
+    }
 
-        // Overlay = view is at-or-above base_path, OR at-or-above any
-        // update path. These are the paths that "see" the merged structure
-        // from above. Anything else (including descendants of base_path
-        // that aren't on an update path) defers to the tree.
-        let base = self.base_path.as_ref();
-        if is_path_at_or_above(view, base) {
-            return UpdateRegion::Overlay;
+    /// Whether the data stored at `path` outlives the deletes below it, which
+    /// are all that `node` holds.
+    fn outlives_deletes(&self, path: &str, node: &WriteNode) -> Result<bool, NeedsPromotion> {
+        if node.is_written() {
+            return Ok(false);
         }
-        for key in self.updates.keys() {
-            let full = self.full_update_path(key);
-            if is_path_at_or_above(view, &full) {
-                return UpdateRegion::Overlay;
+        if let Some(known) = node.outlives_deletes.get() {
+            return Ok(*known);
+        }
+        self.check_tree_promotion(path)?;
+        let mut outlives = self
+            .tree
+            .outlives_deleting(path, &|name| node.children().contains_key(name))?;
+        if !outlives && self.tree.node_exists(path) {
+            // Every child is in `node`, but it may only lose something below.
+            // One that isn't loaded doesn't stop the search: another may settle
+            // it, and if none does they are all loaded at once.
+            let mut unloaded = Vec::new();
+            for (name, child) in node.children() {
+                match self.outlives_deletes(&format!("{path}/{name}"), child) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        outlives = true;
+                        break;
+                    }
+                    Err(needs) => unloaded.push(needs),
+                }
+            }
+            if !outlives && let Some(needs) = unloaded.pop() {
+                let mut also_needed = self.writes.also_needed.lock().unwrap();
+                also_needed.extend(unloaded.into_iter().map(|n| n.path));
+                return Err(needs);
             }
         }
-
-        UpdateRegion::TreeOnly
+        Ok(*node.outlives_deletes.get_or_init(|| outlives))
     }
 
     /// Build a child snapshot at `view_path/name`.
     fn child_snapshot(&self, name: &str) -> LazyUpdateSnapshot {
-        let new_view = if self.view_path.is_empty() {
-            format!("/{}", name)
-        } else {
-            format!("{}/{}", self.view_path, name)
-        };
         LazyUpdateSnapshot {
             tree: Arc::clone(&self.tree),
-            base_path: Arc::clone(&self.base_path),
-            updates: Arc::clone(&self.updates),
-            view_path: new_view,
+            writes: Arc::clone(&self.writes),
+            view_path: format!("{}/{}", self.view_path, name),
         }
     }
 
@@ -628,8 +637,7 @@ impl LazyUpdateSnapshot {
         };
         LazyUpdateSnapshot {
             tree: Arc::clone(&self.tree),
-            base_path: Arc::clone(&self.base_path),
-            updates: Arc::clone(&self.updates),
+            writes: Arc::clone(&self.writes),
             view_path: new_view,
         }
     }
@@ -660,181 +668,28 @@ fn normalize_path(p: &str) -> String {
     }
 }
 
-/// Returns true if `a` is at or above `b` in the path hierarchy.
-/// Root ("") is at-or-above every path.
-fn is_path_at_or_above(a: &str, b: &str) -> bool {
-    if a.is_empty() {
-        return true;
-    }
-    if a == b {
-        return true;
-    }
-    b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b'/')
-}
-
-/// Descend into `value` following the `path` (slash-separated). Returns
-/// the leaf if path is empty, or None if the descent leaves the JSON
-/// (e.g. tries to walk into a primitive).
-fn descend_into<'a>(value: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
-    let mut current = value;
-    for seg in path.split('/').filter(|s| !s.is_empty()) {
-        current = match current {
-            JsonValue::Object(obj) => obj.get(seg)?,
-            _ => return None,
-        };
-    }
-    Some(current)
-}
-
 impl SnapshotTrait for LazyUpdateSnapshot {
     fn val(&self) -> Result<Option<JsonValue>, NeedsPromotion> {
-        match self.region() {
-            UpdateRegion::AtUpdateLeaf { value } => {
-                // Update value is in-memory and bounded by the write payload —
-                // return it directly (matching eager `Snapshot::val()`), so
-                // rules like `newData.hasChildren()` see an actual Object,
-                // not the lazy-tree marker.
-                if value.is_null() || estimate_size(value, 0, MAX_VAL_SIZE) > MAX_VAL_SIZE {
-                    Ok(None)
-                } else {
-                    Ok(Some(value.clone()))
-                }
-            }
-            UpdateRegion::InsideUpdateValue { value, trailing } => {
-                let leaf = descend_into(value, trailing);
-                match leaf {
-                    None => Ok(None),
-                    Some(v) if v.is_null() => Ok(None),
-                    Some(v) => {
-                        if estimate_size(v, 0, MAX_VAL_SIZE) > MAX_VAL_SIZE {
-                            return Ok(None);
-                        }
-                        Ok(Some(v.clone()))
-                    }
-                }
-            }
-            UpdateRegion::Overlay => {
-                // Overlay region: the merged view is tree-children +
-                // update-key contributions. Materializing it would defeat
-                // the laziness, so return the container marker: intended
-                // newData semantics for ancestor containers. Rules that
-                // need to introspect specific children should use
-                // `has_child(name)`, which we resolve without materializing.
-                Ok(Some(JsonValue::String(OBJECT_SENTINEL_MARKER.to_string())))
-            }
-            UpdateRegion::TreeOnly => {
-                self.check_tree_promotion(&self.view_path)?;
-                let v = self.tree.get_value(&self.view_path);
-                match v {
-                    None => Ok(None),
-                    Some(v) if v.is_object() || v.is_array() => {
-                        Ok(Some(JsonValue::String(OBJECT_SENTINEL_MARKER.to_string())))
-                    }
-                    Some(v) => {
-                        if estimate_size(&v, 0, MAX_VAL_SIZE) > MAX_VAL_SIZE {
-                            return Ok(None);
-                        }
-                        Ok(Some(v))
-                    }
-                }
-            }
-        }
+        Ok(match self.view_value()? {
+            ViewValue::Missing => None,
+            ViewValue::Container => Some(JsonValue::String(OBJECT_SENTINEL_MARKER.to_string())),
+            ViewValue::Value(v) => Some(v),
+        })
     }
 
     fn exists(&self) -> Result<bool, NeedsPromotion> {
-        match self.region() {
-            UpdateRegion::AtUpdateLeaf { value } => Ok(json_exists(value)),
-            UpdateRegion::InsideUpdateValue { value, trailing } => {
-                Ok(descend_into(value, trailing).is_some_and(json_exists))
-            }
-            UpdateRegion::Overlay => {
-                // Exists if any update writes a non-null value at-or-below
-                // view_path OR the tree has the path. Updates are checked
-                // first so a write's ancestors resolve without tree access.
-                let view = self.view_path.as_str();
-                for (key, value) in self.updates.iter() {
-                    if !json_exists(value) {
-                        continue;
-                    }
-                    let full = self.full_update_path(key);
-                    if full == view
-                        || full.starts_with(view)
-                            && (view.is_empty() || full.as_bytes().get(view.len()) == Some(&b'/'))
-                    {
-                        return Ok(true);
-                    }
-                }
-                self.check_tree_promotion(&self.view_path)?;
-                Ok(self.tree.node_exists(&self.view_path))
-            }
-            UpdateRegion::TreeOnly => {
-                self.check_tree_promotion(&self.view_path)?;
-                Ok(self.tree.node_exists(&self.view_path))
-            }
-        }
+        self.exists_at(&self.view_path)
     }
 
     fn has_child(&self, name: &str) -> Result<bool, NeedsPromotion> {
-        let view = self.view_path.as_str();
-        let child_path = if view.is_empty() {
-            format!("/{}", name)
-        } else {
-            format!("{}/{}", view, name)
-        };
-
-        match self.region() {
-            UpdateRegion::AtUpdateLeaf { value } => {
-                // Children come from the update value itself.
-                Ok(value
-                    .as_object()
-                    .and_then(|o| o.get(name))
-                    .is_some_and(|v| !v.is_null()))
-            }
-            UpdateRegion::InsideUpdateValue { value, trailing } => {
-                let leaf = descend_into(value, trailing);
-                Ok(leaf
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get(name))
-                    .is_some_and(|v| !v.is_null()))
-            }
-            UpdateRegion::Overlay | UpdateRegion::TreeOnly => {
-                // Two effects from updates:
-                //   - explicit_delete: an update at exactly child_path with
-                //     null value removes the child from the merged view
-                //     (overrides tree).
-                //   - any non-null update at-or-below child_path makes the
-                //     child structurally exist (overrides absence in tree).
-                let mut explicit_delete = false;
-                for (key, value) in self.updates.iter() {
-                    let full = self.full_update_path(key);
-                    if full == child_path {
-                        if value.is_null() {
-                            explicit_delete = true;
-                        } else {
-                            return Ok(true);
-                        }
-                    } else if is_path_at_or_above(&child_path, &full) {
-                        // child_path is an ancestor of full → update writes
-                        // beneath child_path, contributing structure to it.
-                        if !value.is_null() {
-                            return Ok(true);
-                        }
-                    }
-                    // Otherwise full is unrelated or above child_path; for
-                    // the "above" case the AtUpdateLeaf/InsideUpdateValue
-                    // region check earlier would have handled it.
-                }
-
-                if explicit_delete {
-                    return Ok(false);
-                }
-
-                // Defer to tree.
-                self.check_tree_promotion(view)?;
-                self.check_tree_promotion(&child_path)?;
-                Ok(self.tree.node_has_child(view, name))
-            }
+        if name.is_empty() {
+            return Ok(false);
         }
+        let child_path = format!("{}/{}", self.view_path, name);
+        if let Written::Untouched = self.writes.at(&child_path) {
+            self.check_tree_promotion(&self.view_path)?;
+        }
+        self.exists_at(&child_path)
     }
 
     fn has_children(&self, names: &[String]) -> Result<bool, NeedsPromotion> {
@@ -861,15 +716,24 @@ impl SnapshotTrait for LazyUpdateSnapshot {
     }
 
     fn is_string(&self) -> Result<bool, NeedsPromotion> {
-        Ok(matches!(self.val()?, Some(JsonValue::String(_))))
+        Ok(matches!(
+            self.view_value()?,
+            ViewValue::Value(JsonValue::String(_))
+        ))
     }
 
     fn is_number(&self) -> Result<bool, NeedsPromotion> {
-        Ok(matches!(self.val()?, Some(JsonValue::Number(_))))
+        Ok(matches!(
+            self.view_value()?,
+            ViewValue::Value(JsonValue::Number(_))
+        ))
     }
 
     fn is_boolean(&self) -> Result<bool, NeedsPromotion> {
-        Ok(matches!(self.val()?, Some(JsonValue::Bool(_))))
+        Ok(matches!(
+            self.view_value()?,
+            ViewValue::Value(JsonValue::Bool(_))
+        ))
     }
 
     fn get_priority(&self) -> Result<Option<JsonValue>, NeedsPromotion> {
@@ -905,100 +769,45 @@ impl TreeGetter for EmptyTree {
     }
 }
 
-/// `NewData` represents the "what's being written" side of a rules
-/// evaluation, in a form that can produce a `Box<dyn SnapshotTrait>` at
-/// any view_path on demand. Replaces the old eager
-/// `Option<JsonValue>` / `compute_new_data_at_ancestor` pattern.
+/// What a request writes, for a rules evaluation: it produces the `newData`
+/// snapshot at any path on demand. Cheap to clone, so one `NewData` serves every
+/// rule the request is checked against.
 ///
-/// Two flavors:
-///   - **Set**: a SET write at `set_path` with a single value.
-///   - **Update**: an UPDATE write at `base_path` with a (possibly
-///     multi-path) updates map.
-///
-/// Both flavors produce snapshots via `snapshot_at(tree, view_path)`,
-/// which always returns a `LazyUpdateSnapshot`. SET is internally
-/// represented as a single-key updates map at root — the snapshot regions
-/// then handle the SET semantics correctly (children at view_path =
-/// set_path come from the value; descendants inside the value are served
-/// from it; siblings of set_path at any ancestor defer to the tree).
+/// A request with several writes is one `NewData`, made with `from_writes`, so
+/// a rule that is checked for one of them sees what the others leave too.
 #[derive(Clone)]
-pub enum NewData {
-    Set {
-        /// The absolute path the SET targets. Stored for diagnostic /
-        /// validate_children use; the snapshot uses the synthesized
-        /// `backing` map.
-        set_path: String,
-        /// One-key map `{set_path_no_leading_slash: value}` at root,
-        /// pre-built so `snapshot_at` is allocation-free for the map.
-        backing: Arc<serde_json::Map<String, JsonValue>>,
-    },
-    Update {
-        /// The path the UPDATE is targeted at.
-        base_path: String,
-        /// The UPDATE's key/value map. Keys may contain '/' (multi-path).
-        updates: Arc<serde_json::Map<String, JsonValue>>,
-    },
+pub struct NewData {
+    writes: Arc<WriteSet>,
 }
 
 impl std::fmt::Debug for NewData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NewData::Set { set_path, .. } => f
-                .debug_struct("NewData::Set")
-                .field("set_path", set_path)
-                .finish(),
-            NewData::Update { base_path, updates } => f
-                .debug_struct("NewData::Update")
-                .field("base_path", base_path)
-                .field("update_keys", &updates.keys().collect::<Vec<_>>())
-                .finish(),
-        }
-    }
-}
-
-/// Rules see a write as it will be stored: arrays as integer-keyed objects
-/// with null elements dropped (see the array contract in lark-blob's
-/// `arc_value.rs`), so `$index` rules and `hasChildren()` work on them as in
-/// Firebase.
-fn arrays_to_objects(value: JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Array(arr) => JsonValue::Object(
-            arr.into_iter()
-                .enumerate()
-                .filter(|(_, v)| !v.is_null())
-                .map(|(i, v)| (i.to_string(), arrays_to_objects(v)))
-                .collect(),
-        ),
-        JsonValue::Object(obj) => JsonValue::Object(
-            obj.into_iter()
-                .map(|(k, v)| (k, arrays_to_objects(v)))
-                .collect(),
-        ),
-        other => other,
+        f.debug_tuple("NewData").field(&self.writes).finish()
     }
 }
 
 impl NewData {
     /// Build NewData for a SET write.
     pub fn from_set(set_path: String, value: JsonValue) -> Self {
-        let key = set_path.trim_start_matches('/').to_string();
-        let mut map = serde_json::Map::new();
-        map.insert(key, arrays_to_objects(value));
-        Self::Set {
-            set_path,
-            backing: Arc::new(map),
-        }
+        let mut writes = WriteSet::default();
+        writes.set(&set_path, value);
+        Self::from_writes(writes)
     }
 
-    /// Build NewData for an UPDATE write.
+    /// Build NewData for an UPDATE write. Keys may contain '/' (multi-path).
     pub fn from_update(base_path: String, updates: serde_json::Map<String, JsonValue>) -> Self {
-        let updates = updates
-            .into_iter()
-            .map(|(k, v)| (k, arrays_to_objects(v)))
-            .collect();
-        Self::Update {
-            base_path,
-            updates: Arc::new(updates),
+        let mut writes = WriteSet::default();
+        for (key, value) in updates {
+            writes.set(&format!("{base_path}/{key}"), value);
+        }
+        Self::from_writes(writes)
+    }
+
+    /// Build NewData for everything a request writes.
+    pub fn from_writes(mut writes: WriteSet) -> Self {
+        writes.finish();
+        Self {
+            writes: Arc::new(writes),
         }
     }
 
@@ -1009,214 +818,23 @@ impl NewData {
         tree: Arc<dyn TreeGetter>,
         view_path: &str,
     ) -> Box<dyn SnapshotTrait> {
-        let (base, updates) = match self {
-            NewData::Set { backing, .. } => (String::new(), Arc::clone(backing)),
-            NewData::Update { base_path, updates } => (base_path.clone(), Arc::clone(updates)),
-        };
-        Box::new(LazyUpdateSnapshot::with_view_path(
+        Box::new(LazyUpdateSnapshot {
             tree,
-            base,
-            updates,
-            view_path.to_string(),
-        ))
+            writes: Arc::clone(&self.writes),
+            view_path: normalize_path(view_path),
+        })
     }
 
-    /// Iterate the children at `view_path` that this write is actually
-    /// modifying. Returns `(child_name, partial_value)` pairs.
-    ///
-    /// Used by `validate_children` to fire `.validate` rules only on
-    /// children that are being written — matches intended semantics
-    /// ("validate runs on writes") rather than the eager-merge behavior
-    /// of the previous `materialize_at` path which iterated *every*
-    /// merged child including untouched tree-existing siblings.
-    ///
-    /// Behavior:
-    ///   - SET at `set_path` with value `V`:
-    ///     - `view_path == set_path`: yields `V`'s children.
-    ///     - `view_path` is below `set_path`: descends into `V`, yields
-    ///       the descendant's children.
-    ///     - `view_path` is above `set_path`: yields the next path
-    ///       segment of `set_path` past `view_path`, with a partial
-    ///       value built by wrapping `V` in the remaining path.
-    ///   - UPDATE at `base_path` with `updates`:
-    ///     - For each update entry whose full path is at-or-below
-    ///       `view_path`, contribute the relevant child name and
-    ///       partial value. Multiple updates writing under the same
-    ///       child (e.g. `{"a/b": 1, "a/c": 2}`) merge into one entry
-    ///       (`("a", {b: 1, c: 2})`) — last-write-wins for collisions.
-    pub fn writes_at(&self, view_path: &str) -> Vec<(String, JsonValue)> {
-        let view = normalize_path(view_path);
-        let view = view.trim_start_matches('/');
-
-        let mut by_child: std::collections::HashMap<String, JsonValue> =
-            std::collections::HashMap::new();
-
-        let merge_into = |by_child: &mut std::collections::HashMap<String, JsonValue>,
-                          name: String,
-                          value: JsonValue| {
-            match by_child.remove(&name) {
-                Some(existing) => {
-                    by_child.insert(name, json_merge(existing, value));
-                }
-                None => {
-                    by_child.insert(name, value);
-                }
-            }
-        };
-
-        match self {
-            NewData::Set { set_path, backing } => {
-                let value = match backing.values().next() {
-                    Some(v) => v,
-                    None => return Vec::new(),
-                };
-                let setp = set_path.trim_matches('/');
-                if view == setp {
-                    if let Some(obj) = value.as_object() {
-                        for (k, v) in obj {
-                            by_child.insert(k.clone(), v.clone());
-                        }
-                    }
-                } else if let Some(rest) = view.strip_prefix(setp).and_then(|s| {
-                    if setp.is_empty() {
-                        Some(s)
-                    } else {
-                        s.strip_prefix('/')
-                    }
-                }) {
-                    // view below set_path → descend into value.
-                    if let Some(sub) = descend_into(value, rest)
-                        && let Some(obj) = sub.as_object()
-                    {
-                        for (k, v) in obj {
-                            by_child.insert(k.clone(), v.clone());
-                        }
-                    }
-                } else if let Some(rest) = setp.strip_prefix(view).and_then(|s| {
-                    if view.is_empty() {
-                        Some(s)
-                    } else {
-                        s.strip_prefix('/')
-                    }
-                }) {
-                    // view above set_path → next segment of set_path is the
-                    // child being written.
-                    let child_name = rest.split('/').next().unwrap_or("");
-                    if !child_name.is_empty() {
-                        let descend_after_child = &rest[child_name.len()..].trim_start_matches('/');
-                        let child_value = if descend_after_child.is_empty() {
-                            value.clone()
-                        } else {
-                            let segs: Vec<&str> = descend_after_child
-                                .split('/')
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            wrap_in_path(value.clone(), &segs)
-                        };
-                        by_child.insert(child_name.to_string(), child_value);
-                    }
-                }
-            }
-            NewData::Update { base_path, updates } => {
-                for (key, value) in updates.iter() {
-                    let full = full_update_path(base_path, key);
-                    let full = full.trim_matches('/');
-                    if view != full
-                        && !(view.is_empty()
-                            || full.strip_prefix(view).is_some_and(|s| s.starts_with('/')))
-                    {
-                        continue;
-                    }
-                    let rel = if view.is_empty() {
-                        full.to_string()
-                    } else if view == full {
-                        String::new()
-                    } else {
-                        full[view.len() + 1..].to_string()
-                    };
-                    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-                    if segs.is_empty() {
-                        // Update writes exactly at view. Treat its value's
-                        // children as the children being written.
-                        if let Some(obj) = value.as_object() {
-                            for (k, v) in obj {
-                                merge_into(&mut by_child, k.clone(), v.clone());
-                            }
-                        }
-                    } else {
-                        let child_name = segs[0].to_string();
-                        let child_partial = if segs.len() == 1 {
-                            value.clone()
-                        } else {
-                            wrap_in_path(value.clone(), &segs[1..])
-                        };
-                        merge_into(&mut by_child, child_name, child_partial);
-                    }
-                }
-            }
-        }
-
-        by_child.into_iter().collect()
+    /// Takes the unloaded paths lookups came across besides those they reported.
+    pub(super) fn take_also_needed(&self) -> Vec<String> {
+        std::mem::take(&mut self.writes.also_needed.lock().unwrap())
     }
-}
 
-/// Whether a written value leaves data behind: null, and objects whose
-/// children are all null, store nothing.
-fn json_exists(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::Null => false,
-        JsonValue::Object(map) => map.values().any(json_exists),
-        _ => true,
-    }
-}
-
-/// Wrap `value` in nested Objects following `segs`. e.g. `wrap_in_path(V,
-/// &["a", "b"])` returns `{"a": {"b": V}}`. Used by `writes_at` to build
-/// partial values for multi-path UPDATE keys.
-fn wrap_in_path(value: JsonValue, segs: &[&str]) -> JsonValue {
-    let mut current = value;
-    for seg in segs.iter().rev() {
-        let mut map = serde_json::Map::new();
-        map.insert((*seg).to_string(), current);
-        current = JsonValue::Object(map);
-    }
-    current
-}
-
-/// Merge `b` into `a`, last-write-wins for primitive collisions.
-/// Recursively merges Objects key-by-key. Used by `writes_at` to combine
-/// multiple updates that contribute to the same child (e.g.
-/// `{"a/b": 1, "a/c": 2}` → `("a", {b: 1, c: 2})`).
-fn json_merge(a: JsonValue, b: JsonValue) -> JsonValue {
-    match (a, b) {
-        (JsonValue::Object(mut a_map), JsonValue::Object(b_map)) => {
-            for (k, v) in b_map {
-                let existing = a_map.remove(&k);
-                let merged = match existing {
-                    Some(prev) => json_merge(prev, v),
-                    None => v,
-                };
-                a_map.insert(k, merged);
-            }
-            JsonValue::Object(a_map)
-        }
-        (_, b) => b,
-    }
-}
-
-fn full_update_path(base_path: &str, update_key: &str) -> String {
-    let key = update_key.trim_matches('/');
-    let base = base_path.trim_matches('/');
-    if base.is_empty() {
-        if key.is_empty() {
-            String::new()
-        } else {
-            format!("/{}", key)
-        }
-    } else if key.is_empty() {
-        format!("/{}", base)
-    } else {
-        format!("/{}/{}", base, key)
+    /// The names of the children of `view_path` that are being written. The
+    /// `.validate` rules run on these, and not on children that are only in the
+    /// tree.
+    pub fn written_children(&self, view_path: &str) -> Vec<&str> {
+        self.writes.children(view_path)
     }
 }
 
@@ -1980,171 +1598,5 @@ mod tests {
         assert_eq!(normalize_path("a/b"), "/a/b");
         assert_eq!(normalize_path("/a/b"), "/a/b");
         assert_eq!(normalize_path("/a/b/"), "/a/b");
-    }
-
-    #[test]
-    fn lazy_update_descend_into() {
-        let value = serde_json::json!({"a": {"b": {"c": 42}}});
-        assert_eq!(descend_into(&value, ""), Some(&value));
-        assert_eq!(descend_into(&value, "a/b/c"), Some(&serde_json::json!(42)));
-        assert_eq!(descend_into(&value, "a/missing"), None);
-        // Walking through a primitive returns None.
-        assert_eq!(descend_into(&serde_json::json!(5), "a"), None);
-    }
-
-    // -------------------------------------------------------------
-    // NewData::writes_at tests
-    // -------------------------------------------------------------
-
-    fn writes_sorted(mut writes: Vec<(String, JsonValue)>) -> Vec<(String, JsonValue)> {
-        writes.sort_by(|a, b| a.0.cmp(&b.0));
-        writes
-    }
-
-    #[test]
-    fn writes_at_set_at_path() {
-        // SET at /orders/o1 with value V; view = /orders/o1 → V's children.
-        let nd = NewData::from_set(
-            "/orders/o1".to_string(),
-            serde_json::json!({"items": {"a": 1}, "total": 99}),
-        );
-        let writes = writes_sorted(nd.writes_at("/orders/o1"));
-        assert_eq!(
-            writes,
-            vec![
-                ("items".to_string(), serde_json::json!({"a": 1})),
-                ("total".to_string(), serde_json::json!(99)),
-            ]
-        );
-    }
-
-    #[test]
-    fn writes_at_set_view_above() {
-        // SET at /a/b/c with value V; view = /a → child "b" with {c: V}.
-        let nd = NewData::from_set("/a/b/c".to_string(), serde_json::json!(42));
-        let writes = writes_sorted(nd.writes_at("/a"));
-        assert_eq!(
-            writes,
-            vec![("b".to_string(), serde_json::json!({"c": 42}))]
-        );
-    }
-
-    #[test]
-    fn writes_at_set_view_below() {
-        // SET at /a with V = {b: {c: 7}}; view = /a/b → descend, yields c=7.
-        let nd = NewData::from_set("/a".to_string(), serde_json::json!({"b": {"c": 7, "d": 8}}));
-        let writes = writes_sorted(nd.writes_at("/a/b"));
-        assert_eq!(
-            writes,
-            vec![
-                ("c".to_string(), serde_json::json!(7)),
-                ("d".to_string(), serde_json::json!(8)),
-            ]
-        );
-    }
-
-    #[test]
-    fn writes_at_update_only_touched_children() {
-        // UPDATE at /a/b with {x: 5, y: 7}; view = /a/b → only x and y,
-        // not whatever else might exist in the tree at /a/b.
-        let nd = NewData::from_update(
-            "/a/b".to_string(),
-            serde_json::Map::from_iter([
-                ("x".to_string(), serde_json::json!(5)),
-                ("y".to_string(), serde_json::json!(7)),
-            ]),
-        );
-        let writes = writes_sorted(nd.writes_at("/a/b"));
-        assert_eq!(
-            writes,
-            vec![
-                ("x".to_string(), serde_json::json!(5)),
-                ("y".to_string(), serde_json::json!(7)),
-            ]
-        );
-    }
-
-    #[test]
-    fn writes_at_update_multipath_groups_under_same_child() {
-        // UPDATE at "" with multi-path keys that share a first segment.
-        // view = "/" → child "a" partial = {b: 1, c: 2}.
-        let nd = NewData::from_update(
-            String::new(),
-            serde_json::Map::from_iter([
-                ("a/b".to_string(), serde_json::json!(1)),
-                ("a/c".to_string(), serde_json::json!(2)),
-            ]),
-        );
-        let writes = writes_sorted(nd.writes_at(""));
-        assert_eq!(
-            writes,
-            vec![("a".to_string(), serde_json::json!({"b": 1, "c": 2}))]
-        );
-    }
-
-    #[test]
-    fn writes_at_update_view_above_base() {
-        // UPDATE at /a/b with {x: 5}; view = /a → child "b" partial = {x: 5}.
-        let nd = NewData::from_update(
-            "/a/b".to_string(),
-            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(5))]),
-        );
-        let writes = writes_sorted(nd.writes_at("/a"));
-        assert_eq!(writes, vec![("b".to_string(), serde_json::json!({"x": 5}))]);
-    }
-
-    #[test]
-    fn writes_at_update_view_below_returns_inside_partial() {
-        // UPDATE at "" with {"a/b/c": V}; view = /a/b → child "c" with V.
-        let nd = NewData::from_update(
-            String::new(),
-            serde_json::Map::from_iter([("a/b/c".to_string(), serde_json::json!({"k": 1}))]),
-        );
-        let writes = writes_sorted(nd.writes_at("/a/b"));
-        assert_eq!(writes, vec![("c".to_string(), serde_json::json!({"k": 1}))]);
-    }
-
-    #[test]
-    fn writes_at_no_overlap_yields_nothing() {
-        // UPDATE at /a/b; view = /unrelated → no children.
-        let nd = NewData::from_update(
-            "/a/b".to_string(),
-            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(5))]),
-        );
-        assert!(nd.writes_at("/unrelated").is_empty());
-    }
-
-    #[test]
-    fn writes_at_helpers() {
-        assert_eq!(
-            wrap_in_path(serde_json::json!(7), &["a", "b"]),
-            serde_json::json!({"a": {"b": 7}})
-        );
-        assert_eq!(
-            wrap_in_path(serde_json::json!(7), &[]),
-            serde_json::json!(7)
-        );
-
-        assert_eq!(
-            json_merge(
-                serde_json::json!({"a": 1, "shared": 1}),
-                serde_json::json!({"b": 2, "shared": 99})
-            ),
-            serde_json::json!({"a": 1, "b": 2, "shared": 99})
-        );
-        // Non-Object on the right replaces.
-        assert_eq!(
-            json_merge(serde_json::json!({"a": 1}), serde_json::json!("primitive")),
-            serde_json::json!("primitive")
-        );
-    }
-
-    #[test]
-    fn lazy_update_path_relations() {
-        assert!(is_path_at_or_above("", "/a"));
-        assert!(is_path_at_or_above("/a", "/a"));
-        assert!(is_path_at_or_above("/a", "/a/b"));
-        assert!(!is_path_at_or_above("/a", "/b"));
-        assert!(!is_path_at_or_above("/a", "/ab"));
     }
 }

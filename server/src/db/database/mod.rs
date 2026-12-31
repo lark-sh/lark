@@ -48,15 +48,17 @@ use crate::storage::glommio_blob_io::GlommioBlobIO;
 use lark_blob::{BlobError, BlobIO, BlobSession, CachedIO, ReadStats, ShallowValue};
 
 use crate::db::firebase_hash::{compute_firebase_hash, is_firebase_hash};
-use crate::db::query::{QueryError, QueryParams};
+use crate::db::query::QueryParams;
 use crate::db::subscription::{MutationEvent, SubscribeError, ViewManager};
 use crate::db::value::ArcValueSortExt;
 use crate::db::{ArcValue, Path, Tree, is_below};
-use crate::protocol::{ClientMessage, MAX_VOLATILE_WRITE_SIZE, ServerMessage, error, op};
-use crate::rules::{
-    AuthInfo as RulesAuthInfo, Evaluator, NewData, RuleSet, RulesContext, TreeGetter,
+use crate::protocol::{
+    ClientMessage, MAX_VOLATILE_WRITE_SIZE, ServerMessage, TransactionOp, error, op,
 };
-use crate::storage::{WalEntry, WalOp, WalReader, WalWriter, read_file_async};
+use crate::rules::{
+    AuthInfo as RulesAuthInfo, Evaluator, NewData, RuleSet, RulesContext, TreeGetter, WriteSet,
+};
+use crate::storage::{WalOp, WalReader, WalWriter, read_file_async};
 
 /// Wrapper around Arc<RwLock<Tree>> that implements TreeGetter.
 /// This allows rules evaluation to access the tree without holding
@@ -82,7 +84,13 @@ impl TreeGetter for TreeAccessor {
     fn get_node_value(&self, path: &str) -> Option<serde_json::Value> {
         let tree = self.tree.read().unwrap();
         let path = Path::parse(path);
-        tree.get(&path).map(|n| n.to_value())
+        tree.get(&path).map(|n| {
+            if n.is_primitive() || n.is_null() {
+                n.to_value()
+            } else {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        })
     }
 
     fn node_exists(&self, path: &str) -> bool {
@@ -98,6 +106,15 @@ impl TreeGetter for TreeAccessor {
             .and_then(|n| n.get(child_name))
             .map(|c| c.exists())
             .unwrap_or(false)
+    }
+
+    fn outlives_deleting(
+        &self,
+        path: &str,
+        deleted: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, crate::rules::NeedsPromotion> {
+        let tree = self.tree.read().unwrap();
+        tree.outlives_deleting(path, deleted)
     }
 
     fn node_is_loaded(&self, path: &str) -> bool {
@@ -958,6 +975,10 @@ pub struct Database {
     /// Most blob paths one request's rules may load, copied from
     /// `max_rules_loads()` when the database is created.
     max_rules_loads: usize,
+
+    /// How often the WAL is flushed, copied from `wal_sync_interval_ms()` when
+    /// the database is created. Zero is synchronous durability: before each ACK.
+    wal_sync_interval: Duration,
 }
 
 /// Handle to interact with a database.
@@ -969,10 +990,13 @@ pub struct DatabaseHandle {
 }
 
 impl DatabaseHandle {
-    /// Send a message to the database (non-blocking).
-    /// Returns true if sent, false if channel is full (should be rare with proper sizing).
-    pub fn send(&self, msg: InboxMessage) -> bool {
-        self.inbox.try_send(Box::new(msg)).is_ok()
+    /// Queue a message that must not be lost: a client joining or leaving, new
+    /// auth, new rules. These get in however full the inbox is, and in the order
+    /// they were sent relative to clients' own messages. Non-blocking.
+    fn send_control(&self, msg: InboxMessage) {
+        // Only fails once the database has stopped, and then nothing is left for
+        // the message to change.
+        let _ = self.inbox.try_send(Box::new(msg));
     }
 
     /// Add a client to the database.
@@ -984,95 +1008,102 @@ impl DatabaseHandle {
         connection_id: String,
         conn: Arc<dyn ConnectionSender>,
     ) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             add_client: true,
             connection_id,
             conn: Some(conn),
             auth_info: auth,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
-    /// Send a protocol message from a client.
-    pub fn send_message(&self, client_id: String, message: ClientMessage) {
-        self.send_message_with_timestamps(client_id, message, None);
+    /// Send a protocol message from a client. See `send_message_with_timestamps`.
+    pub fn send_message(
+        &self,
+        client_id: String,
+        message: ClientMessage,
+    ) -> Result<(), Box<ClientMessage>> {
+        self.send_message_with_timestamps(client_id, message, None)
     }
 
     /// Send a protocol message from a client with latency tracking timestamps.
     /// Non-blocking.
+    ///
+    /// Gives the message back if INBOX_LIMIT messages are waiting already. The
+    /// caller must then answer it or drop the client.
     pub fn send_message_with_timestamps(
         &self,
         client_id: String,
         message: ClientMessage,
         mut timestamps: Option<crate::metrics::MessageTimestamps>,
-    ) {
+    ) -> Result<(), Box<ClientMessage>> {
+        if self.inbox.len() >= INBOX_LIMIT {
+            return Err(Box::new(message));
+        }
+
         // Stamp just before pushing to inbox
         if let Some(ref mut ts) = timestamps {
             ts.stamp_db_inbox_push();
         }
 
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             message: Some(message),
             timestamps,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
+        Ok(())
     }
 
     /// Notify that a client disconnected.
     /// Non-blocking.
     pub fn client_disconnected(&self, client_id: String) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             disconnect: true,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
     /// Force-evict all promoted paths (for testing eviction/re-promotion).
     pub fn force_evict_all(&self) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             force_evict_all: true,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
     /// Update a client's authentication state.
     /// Non-blocking.
     pub fn update_client_auth(&self, client_id: String, auth: Option<AuthInfo>) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             client_id,
             auth_update: auth,
             has_auth: true,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 
     /// Hot-reload the rules evaluator (called on CONFIG_PUSH).
     /// `None` clears rules (fully open); `Some(e)` installs the new evaluator.
     /// Non-blocking.
     pub fn update_evaluator(&self, evaluator: Option<Evaluator>) {
-        let msg = InboxMessage {
+        self.send_control(InboxMessage {
             has_evaluator_update: true,
             evaluator_update: evaluator,
             ..Default::default()
-        };
-        let _ = self.inbox.try_send(Box::new(msg));
+        });
     }
 }
 
-/// Default inbox channel size - large enough to buffer burst traffic
-const INBOX_CHANNEL_SIZE: usize = 16384;
+/// How many messages can wait in a database's inbox before it takes no more
+/// from clients. Large enough to buffer burst traffic. The channel itself has no
+/// limit, so what must arrive always does (see `send_control`).
+pub(crate) const INBOX_LIMIT: usize = 16384;
 
-/// What a database's inbox carries. Boxed so the channel's slots are a pointer
-/// each: it reserves all INBOX_CHANNEL_SIZE of them up front, for every loaded
-/// database, and an unboxed InboxMessage would make that about 25 MB.
+/// What a database's inbox carries. Boxed so that the queue, which doesn't
+/// shrink after a burst, holds a pointer for each slot and not an InboxMessage.
 pub type Inbox = Box<InboxMessage>;
 
 /// How many of a connection's latest write request IDs are always tracked for
@@ -1157,13 +1188,69 @@ fn process_server_values(
     base_path: &str,
     tree: &Arc<RwLock<Tree>>,
 ) -> Result<(Value, bool), String> {
-    process_server_values_recursive(value, base_path, tree)
+    process_server_values_recursive(value, base_path, &|path| {
+        tree.read().unwrap().get_value(&Path::parse(path))
+    })
+}
+
+/// The same for one write of several, where an increment adds to what the
+/// earlier ones (`writes`) leave at its path.
+fn process_server_values_after(
+    value: Value,
+    base_path: &str,
+    writes: &WriteSet,
+    tree: &Arc<RwLock<Tree>>,
+) -> Result<Value, String> {
+    let current = |path: &str| match writes.get(path) {
+        Some(written) => Some(written.clone()),
+        None => tree.read().unwrap().get_value(&Path::parse(path)),
+    };
+    process_server_values_recursive(value, base_path, &current).map(|(value, _)| value)
+}
+
+/// Whether `value` increments anything. Most writes don't, and this finds that
+/// out without building a path.
+fn has_increment(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => match map.get(".sv") {
+            Some(sv) if map.len() == 1 => sv.get("increment").is_some(),
+            _ => map.values().any(has_increment),
+        },
+        Value::Array(items) => items.iter().any(has_increment),
+        _ => false,
+    }
+}
+
+/// Adds the paths at or below `path` that `value` increments to `paths`.
+fn increment_paths(value: &Value, path: &str, paths: &mut Vec<String>) {
+    let mut add = |key: &str, child: &Value| {
+        increment_paths(
+            child,
+            &format!("{}/{}", path.trim_end_matches('/'), key),
+            paths,
+        )
+    };
+    match value {
+        Value::Object(map) => match map.get(".sv") {
+            Some(sv) if map.len() == 1 => {
+                if sv.get("increment").is_some() {
+                    paths.push(path.to_string());
+                }
+            }
+            _ => map.iter().for_each(|(key, child)| add(key, child)),
+        },
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .for_each(|(i, child)| add(&i.to_string(), child)),
+        _ => {}
+    }
 }
 
 fn process_server_values_recursive(
     value: Value,
     current_path: &str,
-    tree: &Arc<RwLock<Tree>>,
+    current: &dyn Fn(&str) -> Option<Value>,
 ) -> Result<(Value, bool), String> {
     match value {
         Value::Object(map) => {
@@ -1171,7 +1258,7 @@ fn process_server_values_recursive(
             if map.len() == 1
                 && let Some(sv) = map.get(".sv")
             {
-                let resolved = resolve_server_value(sv, current_path, tree)?;
+                let resolved = resolve_server_value(sv, current_path, current)?;
                 return Ok((resolved, true));
             }
 
@@ -1181,7 +1268,7 @@ fn process_server_values_recursive(
             for (key, child) in map {
                 let child_path = format!("{}/{}", current_path.trim_end_matches('/'), key);
                 let (processed, modified) =
-                    process_server_values_recursive(child, &child_path, tree)?;
+                    process_server_values_recursive(child, &child_path, current)?;
                 if modified {
                     any_modified = true;
                 }
@@ -1196,7 +1283,7 @@ fn process_server_values_recursive(
             for (i, elem) in arr.into_iter().enumerate() {
                 let child_path = format!("{}/{}", current_path, i);
                 let (processed, modified) =
-                    process_server_values_recursive(elem, &child_path, tree)?;
+                    process_server_values_recursive(elem, &child_path, current)?;
                 if modified {
                     any_modified = true;
                 }
@@ -1212,7 +1299,11 @@ fn process_server_values_recursive(
 }
 
 /// Resolve a server value placeholder.
-fn resolve_server_value(sv: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Result<Value, String> {
+fn resolve_server_value(
+    sv: &Value,
+    path: &str,
+    current: &dyn Fn(&str) -> Option<Value>,
+) -> Result<Value, String> {
     match sv {
         Value::String(s) if s == "timestamp" => {
             // Return current timestamp in milliseconds
@@ -1228,7 +1319,7 @@ fn resolve_server_value(sv: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Res
             if map.len() == 1
                 && let Some(delta) = map.get("increment")
             {
-                return resolve_increment(delta, path, tree);
+                return resolve_increment(delta, current(path));
             }
             Err(format!("unknown server value object: {:?}", map))
         }
@@ -1275,10 +1366,9 @@ fn validate_value_priority(value: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve increment server value.
-/// Reads current value and adds delta to it.
-/// If current value is null or not a number, treats it as 0.
-fn resolve_increment(delta: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Result<Value, String> {
+/// Resolve increment server value: `current`, the value at its path, plus delta.
+/// If the current value is null or not a number, treats it as 0.
+fn resolve_increment(delta: &Value, current: Option<Value>) -> Result<Value, String> {
     // Convert delta to f64
     let delta_float = match delta {
         Value::Number(n) => n
@@ -1287,21 +1377,7 @@ fn resolve_increment(delta: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Res
         _ => return Err(format!("increment delta must be a number, got {:?}", delta)),
     };
 
-    // Get current value at path
-    let current_float = {
-        let tree_guard = tree.read().unwrap();
-        let parsed_path = Path::parse(path);
-        match tree_guard.get(&parsed_path) {
-            Some(node) => {
-                let val = node.to_value();
-                match val {
-                    Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                    _ => 0.0, // Non-numeric values treated as 0
-                }
-            }
-            None => 0.0, // Null/non-existent treated as 0
-        }
-    };
+    let current_float = current.and_then(|v| v.as_f64()).unwrap_or(0.0);
 
     // Return the sum
     let result = current_float + delta_float;
@@ -1316,5 +1392,7 @@ fn resolve_increment(delta: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Res
     }
 }
 
+#[cfg(test)]
+mod rules_tests;
 #[cfg(test)]
 mod tests;

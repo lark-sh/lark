@@ -591,6 +591,23 @@ pub struct ServerMessage {
     pub auth_uid: Option<String>,
 }
 
+/// Append `text` to `buf` as the inside of a JSON string. A path with nothing to
+/// escape, which is nearly every path, is copied as it is after one scan.
+pub(crate) fn push_json_escaped(buf: &mut Vec<u8>, text: &str) {
+    let needs_escape = |b: u8| b == b'"' || b == b'\\' || b < 0x20;
+    if !text.bytes().any(needs_escape) {
+        buf.extend_from_slice(text.as_bytes());
+        return;
+    }
+    for &b in text.as_bytes() {
+        match b {
+            b'"' | b'\\' => buf.extend_from_slice(&[b'\\', b]),
+            _ if b < 0x20 => buf.extend_from_slice(format!("\\u{:04x}", b).as_bytes()),
+            _ => buf.push(b),
+        }
+    }
+}
+
 impl ServerMessage {
     /// Encode the message to JSON bytes.
     pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
@@ -645,9 +662,9 @@ impl ServerMessage {
         buf.extend_from_slice(b"{\"ev\":\"");
         buf.extend_from_slice(event_type.as_bytes());
         buf.extend_from_slice(b"\",\"sp\":\"");
-        buf.extend_from_slice(subscription_path.as_bytes());
+        push_json_escaped(&mut buf, subscription_path);
         buf.extend_from_slice(b"\",\"p\":\"");
-        buf.extend_from_slice(relative_path.as_bytes());
+        push_json_escaped(&mut buf, relative_path);
         buf.extend_from_slice(b"\",\"v\":");
         buf.extend_from_slice(value_bytes);
 
@@ -1151,6 +1168,34 @@ mod tests {
     // =========================================================================
     // Fast Encoding Tests
     // =========================================================================
+
+    #[test]
+    fn test_push_json_escaped_round_trips() {
+        for text in [
+            "",
+            "/plain/é",
+            r#"/say "hi""#,
+            r"/a\b",
+            "/tab\tnul\0",
+            r#""\"#,
+        ] {
+            let mut buf = vec![b'"'];
+            push_json_escaped(&mut buf, text);
+            buf.push(b'"');
+            let back: String = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(back, text);
+        }
+    }
+
+    #[test]
+    fn test_encode_event_fast_escapes_paths() {
+        let base = ServerMessage::encode_event_fast("put", r#"/a"b"#, r"/c\d", b"1", None, false);
+        for bytes in [ServerMessage::prepend_lark_tag(&base, 3), base] {
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["sp"], serde_json::json!(r#"/a"b"#));
+            assert_eq!(parsed["p"], serde_json::json!(r"/c\d"));
+        }
+    }
 
     #[test]
     fn test_encode_event_fast_put() {

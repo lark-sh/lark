@@ -443,7 +443,15 @@ Writes go to a write-ahead log (WAL) that is compacted into the blob on disk. Tw
 | **Synchronous** | `0` | `false` | Each write is flushed to the page cache before its ACK. No in-memory loss window; survives process crash but not power loss. |
 | **Strict** | `0` | `true` | Each write is flushed **and** `fdatasync`'d before its ACK, so a delivered ACK means the write is durable on the device. Highest per-write latency. |
 
+With an interval of `0`, a write whose flush fails (a full disk, for example) is NACKed with `unavailable`. That means it isn't known to be saved, not that it was undone: subscribers have already received it, reads return it, and it goes to disk if the disk recovers. A restart before then loses it.
+
 Because the interval is in-memory buffering (not batching for throughput on a single connection), lowering it or setting it to `0` increases the fsync/flush rate and therefore write latency. Pick the weakest setting that meets your data-loss tolerance. These are process-wide (all databases on the node share them), set once at startup. See [Durability in TESTING.md](../TESTING.md#durability) for what each mode can lose in each kind of crash.
+
+#### WAL files and disk use
+
+`lark-server` doesn't delete WAL files. After a file is compacted into the blob, startup no longer reads it, but it stays in the database's `wal/` directory, and `lark-compact` doesn't remove it either. Disk use therefore grows with how much is written to a database, not just with how much data it holds. Allow for that when you size the disk, and alert on free space.
+
+Don't clear out `wal/` by hand. A database needs every WAL file since its last compaction, and deleting one of those loses writes or stops the database from loading.
 
 ### `lark-edge` (the gateway / coordinator)
 
@@ -475,6 +483,7 @@ Because the interval is in-memory buffering (not batching for throughput on a si
 | `BATCH_MAX_MESSAGES` | `100` | Messages buffered before a forced flush. |
 | `CLIENT_OUTBOX_MAX_BYTES` | `268435456` (256 MB) | Bytes the edge will queue for one client connection before dropping it. This is the buffer between the backend (which answers at memory speed) and a client draining at its own link speed, so it has to hold a full initial sync. A ceiling, not an allocation: memory is used only by what is actually queued. Kicks are logged at WARN with the reason `outbox full`. |
 | `CLIENT_OUTBOX_WARN_BYTES` | `67108864` (64 MB) | Queued bytes for one client at which a WARN (`Client outbox approaching limit`) is logged. If you see this in normal use, raise the cap before players hit it. |
+| `CLIENT_PREROUTING_MAX_BYTES` | `67108864` (64 MB) | Bytes the edge holds from one client until it knows which database the client is for. A client that sends more is dropped, with a WARN. |
 | `CLIENT_WRITE_DEADLINE` | `10s` | Base time one write to a client may take (Go duration). Fires only when the client has stopped taking bytes; a slow but draining client is never dropped by this. |
 | `CLIENT_WRITE_MIN_BYTES_PER_SEC` | `65536` | Added to the deadline per payload byte, so a large native-protocol frame gets proportionally longer (a 16 MB frame gets 10 s + 256 s at the default). Set to `0` to use the base deadline alone. |
 | `DEBUG` | `false` | Debug-level logging. |

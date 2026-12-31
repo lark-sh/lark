@@ -396,6 +396,32 @@ impl crate::rules::TreeGetter for Tree {
             .unwrap_or(false)
     }
 
+    fn outlives_deleting(
+        &self,
+        path: &str,
+        deleted: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, crate::rules::NeedsPromotion> {
+        let map = match self.get(&Path::parse(path)) {
+            Some(ArcValue::Object(map) | ArcValue::Sentinel(map)) => map,
+            value => return Ok(value.is_some_and(ArcValue::exists)),
+        };
+        let mut unloaded = None;
+        for (name, child) in map.iter().filter(|(name, _)| !deleted(name)) {
+            if child.exists() {
+                return Ok(true);
+            }
+            if child.is_sentinel() {
+                unloaded = Some(name);
+            }
+        }
+        match unloaded {
+            Some(name) => Err(crate::rules::NeedsPromotion {
+                path: format!("{}/{}", path.trim_end_matches('/'), name),
+            }),
+            None => Ok(false),
+        }
+    }
+
     fn node_is_loaded(&self, path: &str) -> bool {
         let path = Path::parse(path);
         // get() returns Some for any node in the tree (including Null).

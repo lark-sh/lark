@@ -103,6 +103,15 @@ impl Database {
         }
     }
 
+    /// Close every client the database still has, and those waiting to join it,
+    /// so they reconnect instead of talking to a database that has stopped.
+    async fn close_remaining_clients(&mut self) {
+        for client in self.clients.values() {
+            client.conn.close();
+        }
+        self.drain_inbox_with_error("Database stopped").await;
+    }
+
     /// Run the database message loop.
     /// Event-driven using Glommio's local_channel with message batching.
     /// Drains up to `LARK_DB_BATCH_MAX_MESSAGES` messages (default 128) or
@@ -168,12 +177,6 @@ impl Database {
         let max_batch_size: usize = db_batch_max_messages();
         let max_batch_duration = Duration::from_millis(db_batch_max_ms());
         const PERIODIC_INTERVAL: Duration = Duration::from_millis(50);
-
-        // WAL flush cadence, configured at startup (LARK_WAL_SYNC_INTERVAL_MS).
-        // 0 means synchronous durability, handled per-write before each ACK in
-        // handle_protocol_message; the timer-driven sync below then just mops up
-        // any residue (and is a no-op when nothing is dirty).
-        let wal_sync_interval = Duration::from_millis(wal_sync_interval_ms());
 
         loop {
             // Wait for first message or periodic timeout
@@ -288,8 +291,11 @@ impl Database {
                 last_volatile_slow_flush = now;
             }
 
-            // Sync WAL to disk (LARK_WAL_SYNC_INTERVAL_MS) - async to avoid blocking other DBs
-            if now.duration_since(last_wal_sync) >= wal_sync_interval {
+            // Sync WAL to disk (LARK_WAL_SYNC_INTERVAL_MS) - async to avoid blocking other DBs.
+            // With an interval of 0, handle_protocol_message does it before each ACK
+            // and this picks up the rest (onDisconnect writes). After a failure,
+            // housekeeping is what tries the disk again.
+            if !self.wal_failed && now.duration_since(last_wal_sync) >= self.wal_sync_interval {
                 self.sync_wal().await;
                 last_wal_sync = now;
             }
@@ -353,6 +359,10 @@ impl Database {
 
         // Drop blob session (owns the IO handle — closes on drop)
         self.blob_session.take();
+
+        // Last, with nothing awaited between this and the caller forgetting the
+        // database: anything that joined while the WAL was closing is in here.
+        self.close_remaining_clients().await;
 
         debug!("Database {} stopped", self.id);
     }
@@ -442,8 +452,12 @@ impl Database {
         }
     }
 
-    async fn handle_protocol_message(&mut self, client_id: &str, mut msg: ClientMessage) {
-        if !trim_message_update_keys(&mut msg) {
+    pub(super) async fn handle_protocol_message(
+        &mut self,
+        client_id: &str,
+        mut msg: ClientMessage,
+    ) {
+        if !normalize_message(&mut msg) {
             let request_id = msg.request_id.as_deref().unwrap_or("").to_string();
             if let Some(nack) = self.nack_invalid_key(client_id, &request_id) {
                 self.send_to_client(client_id, &nack, false, msg.path.as_deref())
@@ -481,11 +495,13 @@ impl Database {
 
         // Synchronous durability mode: when the flush interval is 0, flush (and
         // fdatasync, if FSYNC_ON_WAL_FLUSH) the WAL before acking, so a delivered
-        // ACK guarantees the write reached disk. sync_wal is a no-op when nothing
-        // is dirty (reads, volatile writes), so this only costs on real writes.
-        if self.wal_dirty && wal_sync_interval_ms() == 0 {
-            self.sync_wal().await;
-        }
+        // ACK guarantees the write reached disk. Nothing is dirty after a read or
+        // a volatile write, so this only costs on real writes.
+        let response = if self.wal_sync_interval.is_zero() {
+            self.sync_before_answer(client_id, &msg, response).await
+        } else {
+            response
+        };
 
         // Send response
         if let Some(resp) = response {
@@ -495,10 +511,21 @@ impl Database {
     }
 }
 
-/// Trims the keys of every multi-path update in `msg`: an update, an update
-/// operation in a transaction, and an onDisconnect update. See
-/// `trim_update_keys`. False if one has two keys that name the same path.
-fn trim_message_update_keys(msg: &mut ClientMessage) -> bool {
+/// Puts `msg` in the one form the handlers, the rules and storage all read:
+///
+/// - Paths start with a slash and don't end with one, so `/a/b/` and `a/b` are
+///   handled as `/a/b`. A path with an empty segment inside it keeps it, and
+///   `validate_path` rejects it.
+/// - Transaction operations are named by their one-letter code.
+/// - The keys of every multi-path update (an update, an update operation in a
+///   transaction, and an onDisconnect update) are trimmed. See
+///   `trim_update_keys`.
+///
+/// False if an update has two keys that name the same path.
+fn normalize_message(msg: &mut ClientMessage) -> bool {
+    if let Some(path) = msg.path.as_mut() {
+        normalize_path_in_place(path);
+    }
     let is_update = msg.op == op::UPDATE
         || (msg.op == op::ON_DISCONNECT
             && msg.action.as_deref() == Some(crate::protocol::action::UPDATE));
@@ -512,7 +539,17 @@ fn trim_message_update_keys(msg: &mut ClientMessage) -> bool {
         && let Some(ops) = msg.operations.as_mut()
     {
         for tx_op in ops {
-            if matches!(tx_op.op.as_str(), "u" | "update")
+            normalize_path_in_place(&mut tx_op.path);
+            let code = match tx_op.op.as_str() {
+                "set" => Some("s"),
+                "update" => Some("u"),
+                "remove" => Some("d"),
+                _ => None,
+            };
+            if let Some(code) = code {
+                tx_op.op = code.to_string();
+            }
+            if tx_op.op == "u"
                 && let Some(Value::Object(updates)) = tx_op.value.as_mut()
                 && !crate::db::trim_update_keys(updates)
             {
@@ -521,6 +558,15 @@ fn trim_message_update_keys(msg: &mut ClientMessage) -> bool {
         }
     }
     true
+}
+
+/// `normalize_path` for a path that is nearly always normalized already.
+fn normalize_path_in_place(path: &mut String) {
+    let normalized =
+        path == "/" || (path.starts_with('/') && !path.starts_with("//") && !path.ends_with('/'));
+    if !normalized {
+        *path = crate::db::normalize_path(path);
+    }
 }
 
 #[cfg(test)]

@@ -20,7 +20,10 @@ type Store interface {
 	GetAccountByEmail(ctx context.Context, email string) (*Account, error)
 	ListAccounts(ctx context.Context) ([]*Account, error)
 	CreateAccount(ctx context.Context, a *Account) error
-	UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool) error
+	// UpdateAccountPassword sets the account's password and deletes its
+	// sessions, except keepSessionID, in one transaction. An empty
+	// keepSessionID deletes them all.
+	UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool, keepSessionID string) error
 	DeleteAccount(ctx context.Context, accountID string) error
 	CountAccounts(ctx context.Context) (int, error)
 

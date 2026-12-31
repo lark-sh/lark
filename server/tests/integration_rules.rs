@@ -5,7 +5,9 @@
 mod common;
 
 use common::{TestServer, run_test};
+use lark_server::db::AuthInfo;
 use serde_json::json;
+use std::collections::HashMap;
 
 // =============================================================================
 // Basic Rules Tests
@@ -283,6 +285,58 @@ fn test_rules_anonymous_denied() {
         // Anonymous user should not be able to read
         let result = client.once("/data").await;
         assert!(result.is_err(), "Anonymous read should fail");
+    });
+}
+
+/// A user signed in anonymously has a uid, so they can own data, and rules can
+/// keep them out by their sign-in provider.
+#[test]
+fn test_rules_signed_in_anonymously() {
+    run_test(|| async {
+        let server = TestServer::new();
+        server
+            .set_rules(
+                "guest-db",
+                json!({
+                    "rules": {
+                        "users": { "$uid": { ".write": "auth.uid === $uid" } },
+                        "members": {
+                            ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
+                        }
+                    }
+                }),
+            )
+            .expect("Failed to set rules");
+
+        let auth = |uid: &str, provider: &str| AuthInfo {
+            uid: uid.to_string(),
+            provider: provider.to_string(),
+            token: HashMap::from([(
+                "firebase".to_string(),
+                json!({ "sign_in_provider": provider }),
+            )]),
+            is_admin: false,
+        };
+
+        let mut guest = server.client();
+        guest
+            .connect_with_auth("guest-db", Some(auth("guest-1", "anonymous")))
+            .await;
+        guest
+            .set("/users/guest-1", "mine")
+            .await
+            .expect("a guest can write their own data");
+        assert!(guest.set("/users/other", "x").await.is_err());
+        assert!(guest.set("/members/a", "x").await.is_err());
+
+        let mut member = server.client();
+        member
+            .connect_with_auth("guest-db", Some(auth("user-1", "password")))
+            .await;
+        member
+            .set("/members/a", "x")
+            .await
+            .expect("a member can write");
     });
 }
 

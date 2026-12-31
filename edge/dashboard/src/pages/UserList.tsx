@@ -69,7 +69,7 @@ export function UserList() {
   async function handleReset(user: Account) {
     if (
       !confirm(
-        `Reset password for ${user.email}? Their current sessions stay valid until they sign out.`,
+        `Reset password for ${user.email}? This signs them out everywhere.`,
       )
     )
       return;

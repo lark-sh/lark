@@ -7,6 +7,8 @@ mod subscription;
 mod tree;
 mod value;
 
+#[cfg(test)]
+pub(crate) use database::INBOX_LIMIT;
 pub use database::{
     AuthInfo, ClientInfo, CompactionComplete, ConnectionSender, Database, DatabaseHandle,
     DatabaseState, DisconnectAction, Inbox, InboxMessage, SendError, blob_path, log_dropped_send,

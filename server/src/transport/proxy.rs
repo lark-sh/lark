@@ -35,7 +35,9 @@ use tracing::{debug, error, info, trace, warn};
 /// Maximum clients per proxy connection
 const MAX_CLIENTS_PER_PROXY: usize = 65536;
 
-/// Outbox buffer size per proxy connection
+/// How many messages can wait in a proxy connection's outbox before it takes no
+/// more data for clients. The channel itself has no limit, so control messages
+/// always get in.
 const OUTBOX_SIZE: usize = 524288;
 
 /// Batch parameters for outgoing writes
@@ -204,9 +206,7 @@ impl VirtualClient {
             data,
         };
 
-        self.outbox
-            .try_send(msg)
-            .map_err(|_| SendError::ChannelClosed)
+        self.queue(msg)
     }
 
     /// Send data synchronously (non-blocking, may drop if full).
@@ -238,13 +238,26 @@ impl VirtualClient {
         // On a full outbox we report BufferFull regardless: every caller drops the
         // message anyway, and reporting the failure keeps drop logging and the
         // "subscribers notified" counts accurate.
-        match self.outbox.try_send(msg) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(SendError::BufferFull),
-        }
+        self.queue(msg)
     }
 
-    /// Close this client connection.
+    /// Put a data message in the outbox, unless it holds OUTBOX_SIZE already.
+    fn queue(&self, msg: OutgoingMessage) -> Result<(), SendError> {
+        if self.outbox.len() >= OUTBOX_SIZE {
+            return Err(SendError::BufferFull);
+        }
+        self.outbox
+            .try_send(msg)
+            .map_err(|_| SendError::ChannelClosed)
+    }
+
+    /// Whether this client is closed or about to be.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Close this client connection. The CLOSE goes in the outbox even when that
+    /// is too full for data: a client that is never told would wait forever.
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return; // Already closed
@@ -276,17 +289,27 @@ impl VirtualClient {
         Rc::as_ptr(&self.outbox) as usize
     }
 
-    /// Test-only constructor. The outbox channel is created but no reader is
-    /// attached, so any `send`/`try_send` call will block or fail — tests that
-    /// only need to drive handler logic (not message I/O) can use this.
+    /// Test-only constructor. The outbox has no reader, so any `send`/`try_send`
+    /// call fails — tests that only need to drive handler logic (not message I/O)
+    /// can use this.
     #[cfg(test)]
     pub(crate) fn new_for_test(
         client_id: u32,
         project_id: impl Into<String>,
         database_id: impl Into<String>,
     ) -> Self {
-        let (tx, _rx) = local_channel::new_bounded(1);
-        Self {
+        Self::new_for_test_with_outbox(client_id, project_id, database_id).0
+    }
+
+    /// Test-only constructor that also returns the outbox the client sends to.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_outbox(
+        client_id: u32,
+        project_id: impl Into<String>,
+        database_id: impl Into<String>,
+    ) -> (Self, LocalReceiver<OutgoingMessage>) {
+        let (tx, rx) = local_channel::new_unbounded();
+        let client = Self {
             id: format!("test_{}", client_id),
             client_id,
             protocol: 0,
@@ -297,7 +320,8 @@ impl VirtualClient {
             firebase_adapter: None,
             outbox: Rc::new(tx),
             closed: AtomicBool::new(false),
-        }
+        };
+        (client, rx)
     }
 
     /// Send a broadcast message with a pre-built payload.
@@ -315,9 +339,7 @@ impl VirtualClient {
             data: Bytes::copy_from_slice(payload),
         };
 
-        self.outbox
-            .try_send(msg)
-            .map_err(|_| SendError::ChannelClosed)
+        self.queue(msg)
     }
 }
 
@@ -457,7 +479,7 @@ impl<H: ProxyHandler + 'static> ProxyConnection<H> {
         remote_addr: String,
         server_secret: Rc<String>,
     ) -> Self {
-        let (outbox_tx, outbox_rx) = local_channel::new_bounded(OUTBOX_SIZE);
+        let (outbox_tx, outbox_rx) = local_channel::new_unbounded();
 
         Self {
             handler,
@@ -490,7 +512,29 @@ impl<H: ProxyHandler + 'static> ProxyConnection<H> {
     /// Uses interleaved read/write with select! to ensure both directions work.
     /// Outgoing messages are batched up to BATCH_MAX_SIZE or BATCH_INTERVAL_MS
     /// to reduce syscall overhead.
-    pub async fn run(mut self, mut stream: glommio::net::TcpStream) -> io::Result<()> {
+    pub async fn run(mut self, stream: glommio::net::TcpStream) -> io::Result<()> {
+        let result = self.serve(stream).await;
+
+        // However the connection ended, its clients are gone with it, and their
+        // databases have to know.
+        self.disconnect_all();
+
+        trace!(
+            "Proxy connection closed from {} (recv={}, sent={})",
+            self.remote_addr, self.messages_received, self.messages_sent
+        );
+        result
+    }
+
+    /// End the session of every client on this connection.
+    fn disconnect_all(&mut self) {
+        for (_, client) in self.clients.drain() {
+            client.closed.store(true, Ordering::SeqCst);
+            self.handler.on_disconnect(client);
+        }
+    }
+
+    async fn serve(&mut self, mut stream: glommio::net::TcpStream) -> io::Result<()> {
         trace!(
             "Proxy connection from {} on core {}",
             self.remote_addr, self.core_id
@@ -700,16 +744,6 @@ impl<H: ProxyHandler + 'static> ProxyConnection<H> {
         if !write_buf.is_empty() {
             stream.write_all(&write_buf).await?;
         }
-
-        // Cleanup all clients
-        for (_, client) in self.clients.drain() {
-            self.handler.on_disconnect(client);
-        }
-
-        trace!(
-            "Proxy connection closed from {} (recv={}, sent={})",
-            self.remote_addr, self.messages_received, self.messages_sent
-        );
 
         Ok(())
     }
@@ -966,9 +1000,17 @@ impl<H: ProxyHandler + 'static> ProxyConnection<H> {
             &payload[..std::cmp::min(32, payload.len())]
         );
 
-        if self.clients.contains_key(&client_id) {
-            warn!("Duplicate client ID: {}", client_id);
-            return Ok(());
+        // The proxy only reuses an ID once it is done with the client that had
+        // it, so that session is over even though no DISCONNECT came for it. Both
+        // sessions go by the same name in the database: the old one has to leave
+        // before the new one joins.
+        if let Some(old) = self.clients.remove(&client_id) {
+            warn!(
+                "CONNECT for client {}, which is still connected: ending the old session",
+                old.id
+            );
+            old.closed.store(true, Ordering::SeqCst);
+            self.handler.on_disconnect(old);
         }
 
         if self.clients.len() >= MAX_CLIENTS_PER_PROXY {
@@ -1629,5 +1671,104 @@ mod tests {
         let (_, compressed) = VirtualClient::maybe_compress(data);
 
         assert!(!compressed, "Data under threshold should not be compressed");
+    }
+
+    fn core_handler() -> Rc<crate::server::CoreHandler> {
+        let (tx, _rx) = local_channel::new_bounded(16);
+        crate::server::CoreHandler::new(
+            crate::server::CoreHandlerConfig {
+                core_id: 0,
+                nr_cores: 1,
+                port: 0,
+                emulator: true,
+                data_dir: None,
+                template_path: None,
+            },
+            Rc::new(tx),
+            None,
+        )
+    }
+
+    fn proxy_connection(
+        handler: Rc<crate::server::CoreHandler>,
+    ) -> ProxyConnection<crate::server::CoreHandler> {
+        ProxyConnection::new(handler, 0, 1, "test".to_string(), Rc::new(String::new()))
+    }
+
+    fn client_payload(client_id: u32, rest: &[u8]) -> Vec<u8> {
+        [&client_id.to_be_bytes(), rest].concat()
+    }
+
+    async fn sent_json(outbox: &LocalReceiver<OutgoingMessage>) -> Vec<serde_json::Value> {
+        glommio::timer::sleep(Duration::from_millis(50)).await;
+        let mut sent = Vec::new();
+        while let Some(Some(msg)) = poll_immediate(outbox.recv()).await {
+            sent.extend(serde_json::from_slice(&msg.data));
+        }
+        sent
+    }
+
+    #[test]
+    fn test_connect_for_an_id_in_use_replaces_the_session() {
+        glommio::LocalExecutor::default().run(async {
+            let mut conn = proxy_connection(core_handler());
+            let outbox = conn.outbox_rx.take().unwrap();
+            let connect = client_payload(7, &connect_payload_with_auth(""));
+
+            conn.handle_connect(&connect).await.unwrap();
+            let old = conn.clients[&7].clone();
+            for msg in [
+                r#"{"o":"od","p":"/left","a":"s","v":"old","r":"1"}"#,
+                r#"{"o":"sb","p":"/x","r":"2"}"#,
+            ] {
+                let data = client_payload(7, msg.as_bytes());
+                conn.handle_data(&data).await.unwrap();
+            }
+            assert!(!sent_json(&outbox).await.is_empty());
+
+            conn.handle_connect(&connect).await.unwrap();
+            assert!(old.is_closed());
+            assert!(!Rc::ptr_eq(&old, &conn.clients[&7]));
+            for msg in [
+                r#"{"o":"s","p":"/x","v":1,"r":"3"}"#,
+                r#"{"o":"o","p":"/","r":"4"}"#,
+            ] {
+                let data = client_payload(7, msg.as_bytes());
+                conn.handle_data(&data).await.unwrap();
+            }
+
+            // The old session's onDisconnect write ran and its subscription is
+            // gone. The new session is served.
+            let sent = sent_json(&outbox).await;
+            assert!(sent.iter().any(|m| m["a"] == "3"), "{:?}", sent);
+            assert!(!sent.iter().any(|m| m["ev"] == "put"), "{:?}", sent);
+            let read = sent.iter().find(|m| m["oc"] == "4").unwrap();
+            assert_eq!(read["ov"], json!({"left": "old", "x": 1}));
+        });
+    }
+
+    #[test]
+    fn test_a_connection_that_fails_disconnects_its_clients() {
+        use futures::AsyncWriteExt;
+        glommio::LocalExecutor::default().run(async {
+            let handler = core_handler();
+            let mut conn = proxy_connection(handler.clone());
+            conn.handshake_complete = true;
+            let connect = client_payload(7, &connect_payload_with_auth(""));
+            conn.handle_connect(&connect).await.unwrap();
+            assert_eq!(handler.client_count(), 1);
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut edge = glommio::net::TcpStream::connect(addr).await.unwrap();
+            let served = listener.accept().await.unwrap();
+            // A CONNECT too short to hold a client ID.
+            edge.write_all(&[0, 0, 0, 2, proxy_msg::CONNECT, 0])
+                .await
+                .unwrap();
+            edge.flush().await.unwrap();
+            assert!(conn.run(served).await.is_err());
+            assert_eq!(handler.client_count(), 0);
+        });
     }
 }

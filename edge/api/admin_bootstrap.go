@@ -25,7 +25,8 @@ const (
 
 // BootstrapAdminIfEmpty creates an initial admin account when the accounts
 // table is empty. The new account has [db.Account.MustChangePassword]=true
-// so the temporary password printed at boot can only be used once.
+// so the temporary password printed at boot only gets as far as setting a
+// new one.
 //
 // Returns the freshly minted credentials, or empty strings if no bootstrap
 // was needed (the table already has at least one account). main.go is

@@ -6,6 +6,62 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-31
+
+Many of these fixes came out of a security audit by @aharbick. Thank you!
+
+### Upgrading
+
+**Check rules that use `auth != null` if your app uses Firebase anonymous sign-in.** Anonymous users now count as signed in: `auth` holds their `uid`, and `auth.provider` is `"anonymous"`. Lark used to treat them as signed out. To keep them out, add `&& auth.provider !== 'anonymous'`.
+
+Upgrade both `lark-server` and `lark-edge`.
+
+Some requests that used to succeed are now denied:
+
+- A transaction condition needs read permission for the path it tests.
+- An update or transaction is checked against what all its writes leave together, so writes that break a rule only in combination are refused. Writes that are only valid together are now allowed.
+- Deleting an object's last child counts as deleting the object, so a rule that needs `newData.exists()` there refuses it.
+- An onDisconnect write is checked again when it runs, with the auth the client has then. A client that signs out before it disconnects can have the write refused.
+
+### Security
+
+- Transaction operations named `set`, `update` or `remove`, and updates to a path with a trailing slash, no longer skip `.validate` rules. Unknown transaction operations are refused.
+- A transaction condition can no longer be used to test a value the client isn't allowed to read.
+- A negative query limit is refused. It passed rules that cap the limit and returned everything.
+- A read whose query the server would only partly apply is refused: a shallow read with a query, both `limitToFirst` and `limitToLast`, two starts or two ends (such as `startAt` and `startAfter`), or `equalTo` with a range. A client could use the part that was ignored to satisfy a rule like `query.equalTo === auth.uid` and read the rest of the data. The SDKs never send these.
+- A client can no longer be joined to the session, and the auth, of an earlier client that disconnected while the edge was still connecting it or while the backend was overloaded.
+- Signing out or changing user on an open connection always takes effect. Firebase SDK sign-outs were ignored, as were auth changes sent while the connection was being set up. If the server can't be told about the change, the client is disconnected.
+- A key containing `"` or `\` can no longer break or alter the events other clients receive.
+- One client can no longer hold up others on the same backend connection by not reading, or make the edge buffer without limit before it has picked a database. The new limit is `CLIENT_PREROUTING_MAX_BYTES` (default 64 MB).
+- The edge limits how often it fetches Google's signing keys, however many tokens with unknown keys it is sent.
+
+### Added
+
+- `auth.token` in rules has every claim of a Firebase ID token, including `email_verified`, `phone_number` and `firebase.sign_in_provider`.
+- Rules are checked when a project is saved, and rules the server couldn't load are refused with a message that says what's wrong and where. If a project already has rules like that, its other settings can't be saved from the dashboard until they are fixed.
+
+### Changed
+
+- Changing your dashboard password signs you out everywhere else, and resetting someone's password ends their sessions. An account with a temporary password can only set a new one or log out, and the admin API answers anything else with a 403.
+- When a server or a database is too busy to take a client's message, the client is disconnected so it reconnects and sends the message again, and REST requests get an error. Messages used to be lost without a sign.
+- With `LARK_WAL_SYNC_INTERVAL_MS=0`, a write that couldn't be saved is answered with `unavailable`. It used to be acked.
+- REST requests with an invalid token are refused before the body is read.
+- Checking a large update against the rules takes time in proportion to its size. An update with 50,000 keys took a minute and now takes a fraction of a second.
+- Updated ws, js-yaml and minimatch in the dashboard, and ws in the sticky-notes example. None of them ships in the edge image.
+
+### Fixed
+
+- An increment of a value that isn't in memory, as after a restart, adds to the stored value. It counted from 0, so incrementing a stored 41 left 1.
+- `onDisconnect().remove()` and `onDisconnect().set(null)` from Firebase SDKs remove the data. They were acked and then did nothing.
+- Timestamps and increments in onDisconnect writes are worked out when the client disconnects.
+- A disk that fills up no longer leaves a damaged line in the WAL, which stopped the database from loading, and writes that didn't fit are no longer reported as saved.
+- When the connection between an edge and a server fails, the clients on it are disconnected from their databases, so their onDisconnect writes run.
+- In rules, `isString()` is no longer true for an object that a write lands inside, `hasChildren()` is true for stored objects, and server values in a transaction are seen as the numbers they become.
+- The edge finds `.volatile` paths in rules with trailing commas or unquoted keys.
+- WebSocket connections refused for a missing project no longer use up client IDs until the edge restarts.
+- Long-poll clients that the edge drops are told so, and reconnect.
+- Recovering from a failed WAL write no longer adds a `/__wal_recovery_test` key to the database.
+
 ## [0.5.3] — 2026-12-31
 
 ### Security

@@ -56,6 +56,7 @@ package proxy
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"sort"
@@ -107,20 +108,30 @@ func (t *LongPollTransport) Send(data []byte, reliable bool) error {
 	t.mu.Unlock()
 
 	// Queue the message for the next poll
-	t.session.QueueMessage(data)
+	if !t.session.QueueMessage(data) {
+		if t.client != nil {
+			t.client.Kick("long poll queue full",
+				"queue_max_bytes", t.session.maxQueueBytes, "message_bytes", len(data))
+		}
+		t.session.DrainMessages() // Free the memory now, not when the session is removed
+	}
 	return nil
 }
 
-// Close closes the transport
+// Close closes the transport. The client gets what is still queued, and is then
+// told that the session has ended.
 func (t *LongPollTransport) Close() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if t.closed {
+		t.mu.Unlock()
 		return nil
 	}
 	t.closed = true
+	t.mu.Unlock()
 
+	if t.session != nil {
+		t.session.wakePoll()
+	}
 	return nil
 }
 
@@ -155,13 +166,16 @@ type LongPollSession struct {
 
 	mu         sync.Mutex
 	lastActive time.Time
+	polled     bool // True once the client has come back with the session's credentials
 	closed     bool
 	upgraded   bool // True if WS has taken over (LP polls still valid until END_TRANSMISSION)
 
 	// Message queue (messages waiting to be delivered to client)
-	messagesMu   sync.Mutex
-	messages     [][]byte
-	packetNumber int // Monotonically increasing packet number
+	messagesMu    sync.Mutex
+	messages      [][]byte
+	messageBytes  int64 // Size of what is in messages (payload + overhead)
+	maxQueueBytes int64 // Limit on messageBytes
+	packetNumber  int   // Monotonically increasing packet number
 
 	// Pending poll (if a client is waiting for messages)
 	pollMu      sync.Mutex
@@ -171,24 +185,28 @@ type LongPollSession struct {
 
 // NewLongPollSession creates a new Long Poll session
 func NewLongPollSession(projectID, hostname, callbackID string) *LongPollSession {
-	// Generate random session ID (numeric, like Firebase uses)
+	session := &LongPollSession{
+		ID:            generateLongPollID(),
+		Password:      generatePassword(10),
+		projectID:     projectID,
+		hostname:      hostname,
+		callbackID:    callbackID,
+		lastActive:    time.Now(),
+		messages:      make([][]byte, 0, 32),
+		maxQueueBytes: defaultClientOutboxMaxBytes,
+	}
+
+	return session
+}
+
+// generateLongPollID returns a random session ID (numeric, like Firebase uses).
+// It may already be in use.
+func generateLongPollID() string {
 	idBytes := make([]byte, 4)
 	if _, err := rand.Read(idBytes); err != nil {
 		panic(err)
 	}
-	sessionNum := uint32(idBytes[0])<<24 | uint32(idBytes[1])<<16 | uint32(idBytes[2])<<8 | uint32(idBytes[3])
-
-	session := &LongPollSession{
-		ID:         strconv.FormatUint(uint64(sessionNum%10000000), 10),
-		Password:   generatePassword(10),
-		projectID:  projectID,
-		hostname:   hostname,
-		callbackID: callbackID,
-		lastActive: time.Now(),
-		messages:   make([][]byte, 0, 32),
-	}
-
-	return session
+	return strconv.FormatUint(uint64(binary.BigEndian.Uint32(idBytes)%10000000), 10)
 }
 
 // generatePassword generates a random alphanumeric password.
@@ -213,10 +231,11 @@ func (s *LongPollSession) SetClient(client *ClientConn) {
 	s.client = client
 }
 
-// Touch updates the last active time
+// Touch records that the client made a request for this session
 func (s *LongPollSession) Touch() {
 	s.mu.Lock()
 	s.lastActive = time.Now()
+	s.polled = true
 	s.mu.Unlock()
 }
 
@@ -267,19 +286,36 @@ func (s *LongPollSession) Close() {
 	}
 }
 
-// QueueMessage adds a message to the queue for delivery
-func (s *LongPollSession) QueueMessage(data []byte) {
+// QueueMessage adds a message to the queue for delivery. It returns false,
+// without adding it, if the queue would exceed its limit.
+func (s *LongPollSession) QueueMessage(data []byte) bool {
+	size := int64(len(data)) + outboxMsgOverhead
 	s.messagesMu.Lock()
+	if s.messageBytes+size > s.maxQueueBytes {
+		s.messagesMu.Unlock()
+		return false
+	}
 	s.messages = append(s.messages, data)
+	s.messageBytes += size
 	s.messagesMu.Unlock()
 
-	// Wake up any waiting poll
+	s.wakePoll()
+	return true
+}
+
+// wakePoll makes a waiting poll return.
+func (s *LongPollSession) wakePoll() {
 	s.pollMu.Lock()
 	if s.pollWaiter != nil {
 		close(s.pollWaiter)
 		s.pollWaiter = nil
 	}
 	s.pollMu.Unlock()
+}
+
+// ended reports whether the client was closed, so nothing more will be queued.
+func (s *LongPollSession) ended() bool {
+	return s.IsClosed() || s.transport != nil && s.transport.IsClosed()
 }
 
 // DrainMessages returns all queued messages and clears the queue
@@ -289,27 +325,16 @@ func (s *LongPollSession) DrainMessages() ([][]byte, int) {
 
 	msgs := s.messages
 	s.messages = make([][]byte, 0, 32)
+	s.messageBytes = 0
 	s.packetNumber++
 
 	return msgs, s.packetNumber
 }
 
 // WaitForMessages waits for messages with a timeout
-// Returns immediately if messages are available, otherwise waits
+// Returns immediately if messages are available or the session has ended,
+// otherwise waits
 func (s *LongPollSession) WaitForMessages(timeout time.Duration) ([][]byte, int) {
-	// Check if we already have messages
-	s.messagesMu.Lock()
-	if len(s.messages) > 0 {
-		msgs := s.messages
-		s.messages = make([][]byte, 0, 32)
-		s.packetNumber++
-		pn := s.packetNumber
-		s.messagesMu.Unlock()
-		return msgs, pn
-	}
-	s.messagesMu.Unlock()
-
-	// No messages - wait for some to arrive or timeout
 	s.pollMu.Lock()
 	if s.pollWaiter != nil {
 		// Another poll is already waiting - shouldn't happen but handle gracefully
@@ -322,6 +347,14 @@ func (s *LongPollSession) WaitForMessages(timeout time.Duration) ([][]byte, int)
 	timer := time.NewTimer(timeout)
 	s.pollTimeout = timer
 	s.pollMu.Unlock()
+
+	// Check now that the waiter is in place, so nothing slips in between.
+	s.messagesMu.Lock()
+	ready := len(s.messages) > 0
+	s.messagesMu.Unlock()
+	if ready || s.ended() {
+		s.wakePoll()
+	}
 
 	// Wait for either messages or timeout
 	select {
@@ -356,7 +389,13 @@ type LongPollPool struct {
 	closedSessions map[string]time.Time // session ID -> when closed
 
 	idleTimeout time.Duration
+
+	newSessionID func() string // Replaced in tests
 }
+
+// How long a session is kept if the client never comes back after starting it.
+// The SDK polls as soon as it has the session's credentials.
+const longPollFirstPollTimeout = 20 * time.Second
 
 // NewLongPollPool creates a new Long Poll pool
 func NewLongPollPool(server *Server, idleTimeout time.Duration) *LongPollPool {
@@ -365,6 +404,7 @@ func NewLongPollPool(server *Server, idleTimeout time.Duration) *LongPollPool {
 		sessions:       make(map[string]*LongPollSession),
 		closedSessions: make(map[string]time.Time),
 		idleTimeout:    idleTimeout,
+		newSessionID:   generateLongPollID,
 	}
 
 	// Start cleanup goroutine
@@ -391,6 +431,7 @@ func (p *LongPollPool) CreateSession(projectID, hostname, callbackID string) (*L
 	client := newClientConn(p.server, clientID, transport, ProtocolFirebase)
 	transport.SetClient(client)
 	session.SetClient(client)
+	session.maxQueueBytes, _ = client.outboxLimits()
 
 	// Set client metadata
 	client.projectID = projectID
@@ -405,8 +446,11 @@ func (p *LongPollPool) CreateSession(projectID, hostname, callbackID string) (*L
 	// Start client's write loop
 	client.Start()
 
-	// Register session
+	// Register session under an ID nobody else is using
 	p.mu.Lock()
+	for session.ID = p.newSessionID(); p.sessions[session.ID] != nil; {
+		session.ID = p.newSessionID()
+	}
 	p.sessions[session.ID] = session
 	p.mu.Unlock()
 
@@ -504,32 +548,46 @@ func (p *LongPollPool) cleanupLoop() {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		now := time.Now()
-
-		// Clean up idle sessions
-		p.mu.Lock()
-		for id, session := range p.sessions {
-			if now.Sub(session.LastActive()) > p.idleTimeout {
-				logger.Debug("LP removing idle session", "session_id", id)
-				session.Close()
-				delete(p.sessions, id)
-				// Track as closed
-				p.closedMu.Lock()
-				p.closedSessions[id] = now
-				p.closedMu.Unlock()
-			}
-		}
-		p.mu.Unlock()
-
-		// Clean up old closed session records (older than 60 seconds)
-		p.closedMu.Lock()
-		for id, closedAt := range p.closedSessions {
-			if now.Sub(closedAt) > 60*time.Second {
-				delete(p.closedSessions, id)
-			}
-		}
-		p.closedMu.Unlock()
+		p.cleanup(time.Now())
 	}
+}
+
+// cleanup removes sessions that have been idle too long, as of now.
+func (p *LongPollPool) cleanup(now time.Time) {
+	var idle, neverPolled []*LongPollSession
+	p.mu.RLock()
+	for _, session := range p.sessions {
+		session.mu.Lock()
+		idleFor, polled := now.Sub(session.lastActive), session.polled
+		session.mu.Unlock()
+		if idleFor > p.idleTimeout {
+			idle = append(idle, session)
+		} else if !polled && idleFor > longPollFirstPollTimeout {
+			neverPolled = append(neverPolled, session)
+		}
+	}
+	p.mu.RUnlock()
+
+	for _, session := range neverPolled {
+		if session.client == nil {
+			continue
+		}
+		session.client.Kick("long poll session never polled", "timeout", longPollFirstPollTimeout.String())
+		p.RemoveSession(session.ID)
+	}
+	for _, session := range idle {
+		logger.Debug("LP removing idle session", "session_id", session.ID)
+		p.RemoveSession(session.ID)
+	}
+
+	// Clean up old closed session records (older than 60 seconds)
+	p.closedMu.Lock()
+	for id, closedAt := range p.closedSessions {
+		if now.Sub(closedAt) > 60*time.Second {
+			delete(p.closedSessions, id)
+		}
+	}
+	p.closedMu.Unlock()
 }
 
 // Close closes all sessions in the pool
@@ -709,6 +767,14 @@ func (s *Server) handleLongPollPoll(w http.ResponseWriter, session *LongPollSess
 	// Wait for messages (with timeout)
 	// Firebase uses ~30s long poll timeout
 	messages, packetNum := session.WaitForMessages(30 * time.Second)
+
+	// Once the client has been closed and has everything that was queued for
+	// it, tell it so that it reconnects.
+	if len(messages) == 0 && session.ended() {
+		s.lpPool.RemoveSession(session.ID)
+		s.writeLongPollClose(w, callbackID)
+		return
+	}
 
 	// Write JSONP response with messages
 	s.writeLongPollMessages(w, callbackID, packetNum, messages)

@@ -13,7 +13,21 @@ import (
 // cookie is missing, malformed, expired, or points at a deleted account,
 // the wrapped handler is short-circuited with 401. Otherwise the account
 // is attached to the request context (see [AccountFromContext]).
+//
+// An account that has to change its password gets 403 until it does.
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireSessionAnyPassword(func(w http.ResponseWriter, r *http.Request) {
+		if AccountFromContext(r.Context()).MustChangePassword {
+			s.writeError(w, http.StatusForbidden, "password change required")
+			return
+		}
+		next(w, r)
+	})
+}
+
+// requireSessionAnyPassword is requireSession for the routes that stay open
+// to an account that has to change its password.
+func (s *Server) requireSessionAnyPassword(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(sessionCookieName)
 		if err != nil || cookie.Value == "" {
@@ -51,6 +65,7 @@ func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		ctx := contextWithAccount(r.Context(), account)
+		ctx = context.WithValue(ctx, sessionIDCtxKey, session.ID)
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -61,7 +76,10 @@ func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 
 type ctxKey int
 
-const accountCtxKey ctxKey = iota
+const (
+	accountCtxKey ctxKey = iota
+	sessionIDCtxKey
+)
 
 func contextWithAccount(ctx context.Context, a *db.Account) context.Context {
 	return context.WithValue(ctx, accountCtxKey, a)
@@ -76,6 +94,13 @@ func AccountFromContext(ctx context.Context) *db.Account {
 		return a
 	}
 	return nil
+}
+
+// sessionIDFromContext returns the ID of the session that authenticated the
+// request, or "" if the request didn't come through a session check.
+func sessionIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(sessionIDCtxKey).(string)
+	return id
 }
 
 // ---------------------------------------------------------------------------

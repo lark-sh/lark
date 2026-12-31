@@ -124,15 +124,28 @@ func (db *SqliteDB) CreateAccount(ctx context.Context, a *Account) error {
 	return err
 }
 
-func (db *SqliteDB) UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool) error {
+func (db *SqliteDB) UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool, keepSessionID string) error {
 	mustChange := 0
 	if mustChangePassword {
 		mustChange = 1
 	}
-	_, err := db.sql.ExecContext(ctx, `
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE accounts SET password_hash = ?, must_change_password = ? WHERE id = ?
-	`, passwordHash, mustChange, accountID)
-	return err
+	`, passwordHash, mustChange, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM sessions WHERE account_id = ? AND id <> ?
+	`, accountID, keepSessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (db *SqliteDB) CountAccounts(ctx context.Context) (int, error) {

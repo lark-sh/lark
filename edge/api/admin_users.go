@@ -151,7 +151,8 @@ func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Req
 		s.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if err := s.db.UpdateAccountPassword(r.Context(), id, hash, true); err != nil {
+	// All of the user's sessions end, including this one if they reset their own.
+	if err := s.db.UpdateAccountPassword(r.Context(), id, hash, true, ""); err != nil {
 		logger.Error("admin/users reset-password", "error", err, "user_id", id)
 		s.writeError(w, http.StatusInternalServerError, "internal error")
 		return
