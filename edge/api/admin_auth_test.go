@@ -298,3 +298,146 @@ func TestAdminRoutes_DisabledByConfig(t *testing.T) {
 		t.Errorf("with admin disabled: got %d, want 404", resp.StatusCode)
 	}
 }
+
+func meStatus(t *testing.T, s *Server, cookie *http.Cookie) int {
+	t.Helper()
+	return getJSON(t, s, "/admin/api/me", cookie, nil)
+}
+
+func TestChangePassword_EndsOtherSessions(t *testing.T) {
+	s, store, cleanup := newTestServer(t)
+	defer cleanup()
+
+	current := loggedIn(t, s, "admin@local", "old-password-1")
+	other := sessionCookie(t, postJSON(t, s, "/admin/api/login", adminLoginRequest{
+		Email: "admin@local", Password: "old-password-1",
+	}, nil))
+	seedAccount(t, store, "bob@local", "bob-password-1", false)
+	bob := sessionCookie(t, postJSON(t, s, "/admin/api/login", adminLoginRequest{
+		Email: "bob@local", Password: "bob-password-1",
+	}, nil))
+
+	// A refused change leaves every session alone.
+	refused := postJSON(t, s, "/admin/api/change-password", adminChangePasswordRequest{
+		CurrentPassword: "wrong", NewPassword: "new-password-2",
+	}, current)
+	if refused.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong current password: got %d, want 401", refused.StatusCode)
+	}
+	if code := meStatus(t, s, other); code != http.StatusOK {
+		t.Errorf("other session after a refused change: got %d, want 200", code)
+	}
+
+	resp := postJSON(t, s, "/admin/api/change-password", adminChangePasswordRequest{
+		CurrentPassword: "old-password-1", NewPassword: "new-password-2",
+	}, current)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("change-password: got %d, want 200", resp.StatusCode)
+	}
+
+	if code := meStatus(t, s, current); code != http.StatusOK {
+		t.Errorf("session that changed the password: got %d, want 200", code)
+	}
+	if code := meStatus(t, s, other); code != http.StatusUnauthorized {
+		t.Errorf("other session: got %d, want 401", code)
+	}
+	if code := meStatus(t, s, bob); code != http.StatusOK {
+		t.Errorf("another user's session: got %d, want 200", code)
+	}
+}
+
+func TestResetPassword_EndsAllSessions(t *testing.T) {
+	s, store, cleanup := newTestServer(t)
+	defer cleanup()
+
+	admin := loggedIn(t, s, "admin@local", "admin-password-1")
+	bobAccount := seedAccount(t, store, "bob@local", "bob-password-1", false)
+	var bob []*http.Cookie
+	for range 2 {
+		bob = append(bob, sessionCookie(t, postJSON(t, s, "/admin/api/login", adminLoginRequest{
+			Email: "bob@local", Password: "bob-password-1",
+		}, nil)))
+	}
+
+	if code := reqJSON(t, s, http.MethodPost, "/admin/api/users/"+bobAccount.ID+"/reset-password",
+		nil, admin, nil); code != http.StatusOK {
+		t.Fatalf("reset: got %d", code)
+	}
+
+	for i, cookie := range bob {
+		if code := meStatus(t, s, cookie); code != http.StatusUnauthorized {
+			t.Errorf("bob's session %d: got %d, want 401", i, code)
+		}
+	}
+	if code := meStatus(t, s, admin); code != http.StatusOK {
+		t.Errorf("the admin's session: got %d, want 200", code)
+	}
+}
+
+// Until a flagged account changes its password, only /me, change-password and
+// logout answer it.
+func TestMustChangePassword_BlocksOtherRoutes(t *testing.T) {
+	s, store, cleanup := newTestServer(t)
+	defer cleanup()
+	other := seedAccount(t, store, "bob@local", "bob-password-1", false)
+	seedAccount(t, store, "admin@local", "temp-password-1", true /* mustChange */)
+	cookie := sessionCookie(t, postJSON(t, s, "/admin/api/login", adminLoginRequest{
+		Email: "admin@local", Password: "temp-password-1",
+	}, nil))
+	if err := store.CreateProject(context.Background(), &db.Project{ID: "p", Name: "P", SecretKey: "s", AdminSecretKey: "a"}); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	blocked := []struct{ method, path string }{
+		{http.MethodGet, "/admin/api/users"},
+		{http.MethodPost, "/admin/api/users"},
+		{http.MethodDelete, "/admin/api/users/" + other.ID},
+		{http.MethodPost, "/admin/api/users/" + other.ID + "/reset-password"},
+		{http.MethodGet, "/admin/api/projects"},
+		{http.MethodGet, "/admin/api/projects/p"},
+		{http.MethodPost, "/admin/api/projects"},
+		{http.MethodPatch, "/admin/api/projects/p"},
+		{http.MethodDelete, "/admin/api/projects/p"},
+		{http.MethodPost, "/admin/api/projects/p/regenerate-secret"},
+		{http.MethodPost, "/admin/api/projects/p/admin-token"},
+		{http.MethodGet, "/admin/api/projects/p/databases"},
+		{http.MethodPost, "/admin/api/projects/p/databases"},
+		{http.MethodDelete, "/admin/api/projects/p/databases/d"},
+		{http.MethodGet, "/admin/api/projects/p/dashboard"},
+		{http.MethodGet, "/admin/api/projects/p/events"},
+		{http.MethodGet, "/admin/api/stats"},
+	}
+	for _, r := range blocked {
+		if code := reqJSON(t, s, r.method, r.path, struct{}{}, cookie, nil); code != http.StatusForbidden {
+			t.Errorf("%s %s: got %d, want 403", r.method, r.path, code)
+		}
+	}
+	if code := meStatus(t, s, cookie); code != http.StatusOK {
+		t.Errorf("/me: got %d, want 200", code)
+	}
+
+	resp := postJSON(t, s, "/admin/api/change-password", adminChangePasswordRequest{
+		NewPassword: "real-password-1",
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("change-password: got %d, want 200", resp.StatusCode)
+	}
+	if code := getJSON(t, s, "/admin/api/projects", cookie, nil); code != http.StatusOK {
+		t.Errorf("projects after the change: got %d, want 200", code)
+	}
+}
+
+func TestMustChangePassword_CanLogOut(t *testing.T) {
+	s, store, cleanup := newTestServer(t)
+	defer cleanup()
+	seedAccount(t, store, "admin@local", "temp-password-1", true /* mustChange */)
+	cookie := sessionCookie(t, postJSON(t, s, "/admin/api/login", adminLoginRequest{
+		Email: "admin@local", Password: "temp-password-1",
+	}, nil))
+	if resp := postJSON(t, s, "/admin/api/logout", struct{}{}, cookie); resp.StatusCode != http.StatusOK {
+		t.Errorf("logout: got %d, want 200", resp.StatusCode)
+	}
+	if code := meStatus(t, s, cookie); code != http.StatusUnauthorized {
+		t.Errorf("/me after logout: got %d, want 401", code)
+	}
+}

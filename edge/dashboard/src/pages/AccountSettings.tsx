@@ -31,7 +31,7 @@ export function AccountSettings() {
       <section className="bg-white rounded-lg border border-gray-200 p-6">
         <h2 className="text-lg font-medium text-gray-900 mb-1">Change password</h2>
         <p className="text-sm text-gray-500 mb-4">
-          You'll stay signed in on this device.
+          You'll stay signed in here and be signed out everywhere else.
         </p>
         {savedAt && (
           <div className="mb-4 text-sm text-green-700 bg-green-50 border border-green-200 rounded-md px-3 py-2">

@@ -142,11 +142,24 @@ func (db *PostgresDB) CreateAccount(ctx context.Context, a *Account) error {
 	return err
 }
 
-func (db *PostgresDB) UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool) error {
-	_, err := db.pool.Exec(ctx, `
+func (db *PostgresDB) UpdateAccountPassword(ctx context.Context, accountID, passwordHash string, mustChangePassword bool, keepSessionID string) error {
+	tx, err := db.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
 		UPDATE accounts SET password_hash = $1, must_change_password = $2 WHERE id = $3
-	`, passwordHash, mustChangePassword, accountID)
-	return err
+	`, passwordHash, mustChangePassword, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM sessions WHERE account_id = $1 AND id <> $2
+	`, accountID, keepSessionID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (db *PostgresDB) CountAccounts(ctx context.Context) (int, error) {
