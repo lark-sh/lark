@@ -6,6 +6,8 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-31
+
 ### Security
 
 - Firebase custom tokens are only accepted from a service account in the project's own Firebase project. The issuer check matched only the end of the name, so a crafted token signed by another project's service account could sign in as any user. Projects without a Firebase project ID weren't affected. Upgrade `lark-edge`.
