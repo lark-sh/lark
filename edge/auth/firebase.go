@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -246,8 +247,8 @@ func (c *ServiceAccountKeyCache) GetKey(serviceAccountEmail, kid string) (*rsa.P
 
 // refreshServiceAccount fetches the latest public keys for a service account.
 func (c *ServiceAccountKeyCache) refreshServiceAccount(email string) error {
-	url := googleServiceAccountCertsBase + email
-	resp, err := c.httpClient.Get(url)
+	certsURL := googleServiceAccountCertsBase + url.PathEscape(email)
+	resp, err := c.httpClient.Get(certsURL)
 	if err != nil {
 		return err
 	}
@@ -548,6 +549,25 @@ func (v *FirebaseValidator) Validate(tokenString string) (*Info, error) {
 	return info, nil
 }
 
+// isProjectServiceAccount reports whether email is exactly
+// {name}@{projectID}.iam.gserviceaccount.com, where name holds only the
+// characters Google allows in one: lowercase letters, digits and hyphens.
+//
+// The email comes from a token that hasn't been verified yet and picks which
+// account's keys verify it, so nothing else may appear in it.
+func isProjectServiceAccount(email, projectID string) bool {
+	name, ok := strings.CutSuffix(email, "@"+projectID+".iam.gserviceaccount.com")
+	if !ok || name == "" {
+		return false
+	}
+	for _, c := range name {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateCustomToken validates a Firebase Custom Token (RS256).
 // These are created by backend servers using Firebase Admin SDK and can be sent
 // directly to Lark or exchanged for an ID token via Firebase Auth.
@@ -589,8 +609,7 @@ func (v *FirebaseValidator) ValidateCustomToken(tokenString string, firebaseProj
 	// Validate issuer is a service account from the expected project
 	// Format: {name}@{projectID}.iam.gserviceaccount.com
 	serviceAccountEmail := claims.Issuer
-	expectedSuffix := "@" + firebaseProjectID + ".iam.gserviceaccount.com"
-	if !strings.HasSuffix(serviceAccountEmail, expectedSuffix) {
+	if !isProjectServiceAccount(serviceAccountEmail, firebaseProjectID) {
 		return nil, fmt.Errorf("%w: expected service account from project %s, got %s",
 			ErrInvalidServiceAccount, firebaseProjectID, serviceAccountEmail)
 	}
