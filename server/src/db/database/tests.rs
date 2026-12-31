@@ -109,20 +109,20 @@ fn test_path_overlaps_pattern() {
     ));
 }
 
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
+pub(super) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let local_ex = glommio::LocalExecutor::default();
     local_ex.run(f)
 }
 
 // Mock connection for testing
-struct MockConnection {
+pub(super) struct MockConnection {
     messages: Arc<Mutex<Vec<Vec<u8>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockConnection {
     #[allow(clippy::type_complexity)] // test helper: (conn, captured-writes)
-    fn new() -> (Arc<Self>, Arc<Mutex<Vec<Vec<u8>>>>) {
+    pub(super) fn new() -> (Arc<Self>, Arc<Mutex<Vec<Vec<u8>>>>) {
         let messages = Arc::new(Mutex::new(Vec::new()));
         let conn = Arc::new(Self {
             messages: messages.clone(),
@@ -1334,7 +1334,7 @@ fn test_init_wal_writer_returns_true_for_valid_dir() {
 
 /// Helper: create a blob-backed database with known data in the blob.
 /// Returns (db, _temp_dir) — keep _temp_dir alive for the test duration.
-async fn make_blob_backed_db(data: Value) -> (Database, tempfile::TempDir) {
+pub(super) async fn make_blob_backed_db(data: Value) -> (Database, tempfile::TempDir) {
     use tempfile::TempDir;
 
     let temp_dir = TempDir::new().unwrap();

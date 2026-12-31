@@ -48,7 +48,7 @@ use crate::storage::glommio_blob_io::GlommioBlobIO;
 use lark_blob::{BlobError, BlobIO, BlobSession, CachedIO, ReadStats, ShallowValue};
 
 use crate::db::firebase_hash::{compute_firebase_hash, is_firebase_hash};
-use crate::db::query::{QueryError, QueryParams};
+use crate::db::query::QueryParams;
 use crate::db::subscription::{MutationEvent, SubscribeError, ViewManager};
 use crate::db::value::ArcValueSortExt;
 use crate::db::{ArcValue, Path, Tree, is_below};
@@ -82,7 +82,13 @@ impl TreeGetter for TreeAccessor {
     fn get_node_value(&self, path: &str) -> Option<serde_json::Value> {
         let tree = self.tree.read().unwrap();
         let path = Path::parse(path);
-        tree.get(&path).map(|n| n.to_value())
+        tree.get(&path).map(|n| {
+            if n.is_primitive() || n.is_null() {
+                n.to_value()
+            } else {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        })
     }
 
     fn node_exists(&self, path: &str) -> bool {
@@ -1316,5 +1322,7 @@ fn resolve_increment(delta: &Value, path: &str, tree: &Arc<RwLock<Tree>>) -> Res
     }
 }
 
+#[cfg(test)]
+mod rules_tests;
 #[cfg(test)]
 mod tests;

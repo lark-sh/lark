@@ -117,15 +117,26 @@ impl Database {
         // segment → rejected here, before the two tokenizers can disagree about
         // where the write lands).
         for op in operations {
+            // Every check below goes by this code, so an operation that isn't
+            // one of them can't be skipped by one step and applied by another.
+            if !matches!(op.op.as_str(), "s" | "u" | "d" | "c") {
+                self.record_nacked_write(client_id, request_id);
+                return Some(ServerMessage::nack(
+                    request_id,
+                    error::INVALID_DATA,
+                    "unknown transaction operation",
+                ));
+            }
+
             let check = || -> Result<(), crate::db::KeyError> {
                 crate::db::validate_path(&op.path)?;
                 match (op.op.as_str(), &op.value) {
                     // SET: the value's object keys become storage keys.
-                    ("s" | "set", Some(value)) => validate_value_keys(value)?,
+                    ("s", Some(value)) => validate_value_keys(value)?,
                     // UPDATE: each map key is a relative path appended to op.path
                     // (validate the full landing path), and each update value's
                     // own object keys become storage keys too.
-                    ("u" | "update", Some(Value::Object(map))) => {
+                    ("u", Some(Value::Object(map))) => {
                         for (key, val) in map {
                             let full = format!("{}/{}", op.path.trim_end_matches('/'), key);
                             crate::db::validate_path(&full)?;
@@ -152,11 +163,11 @@ impl Database {
             // Reject ops whose landing path + value nesting would exceed the
             // depth cap (same rule the single-op SET/UPDATE handlers enforce).
             let too_deep = match (op.op.as_str(), &op.value) {
-                ("s" | "set", Some(value)) => {
+                ("s", Some(value)) => {
                     crate::db::path_depth(&op.path) + json_value_depth(value)
                         > crate::db::MAX_PATH_DEPTH
                 }
-                ("u" | "update", Some(Value::Object(map))) => map.iter().any(|(key, val)| {
+                ("u", Some(Value::Object(map))) => map.iter().any(|(key, val)| {
                     let full = format!("{}/{}", op.path.trim_end_matches('/'), key);
                     crate::db::path_depth(&full) + json_value_depth(val) > crate::db::MAX_PATH_DEPTH
                 }),
@@ -200,25 +211,57 @@ impl Database {
         // Validate all conditions. Promotion is idempotent, so dedup repeated
         // condition paths within the transaction — promoting a path twice is
         // wasted disk work and an avoidable amplification vector (audit M-2).
+        //
+        // A condition's answer says whether a guess at the stored value is
+        // right, so it is a read of its path: it takes the same permission and
+        // the same size limit as one, both checked before anything is loaded.
         let mut promoted: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for op in operations {
             if op.op == "c" {
-                // Promote from blob if needed for accurate condition check.
-                // Use deep promotion so container values are fully loaded —
-                // shallow promotion leaves Sentinel children which would
-                // serialize to null and break value/hash comparisons.
-                if promoted.insert(op.path.as_str())
-                    && let Err(e) = self.promote_path_deep(&op.path).await
-                {
-                    warn!(
-                        "NACK TRANSACTION: promotion failed for condition at {}: {}",
-                        op.path, e
-                    );
-                    return Some(ServerMessage::nack(
-                        request_id,
-                        error::UNAVAILABLE,
-                        &format!("Failed to load data for condition check: {}", e),
-                    ));
+                if promoted.insert(op.path.as_str()) {
+                    if !self.can_read(client_id, &op.path, None).await {
+                        debug!(
+                            "NACK {}: TRANSACTION condition needs read permission at {} for client {} | auth: {}",
+                            self.id,
+                            op.path,
+                            client_id,
+                            self.get_auth_summary(client_id)
+                        );
+                        self.metrics.record_permission_denial();
+                        self.record_nacked_write(client_id, request_id);
+                        return Some(ServerMessage::nack(
+                            request_id,
+                            error::PERMISSION_DENIED,
+                            "read permission denied for condition",
+                        ));
+                    }
+
+                    let is_loaded = self.tree.read().unwrap().node_is_loaded(&op.path)
+                        && !self.has_sentinel_at_or_below(&op.path);
+                    if !is_loaded
+                        && let Some(nack) = self
+                            .nack_oversized_read(client_id, request_id, &op.path)
+                            .await
+                    {
+                        self.record_nacked_write(client_id, request_id);
+                        return Some(nack);
+                    }
+
+                    // Promote from blob if needed for accurate condition check.
+                    // Use deep promotion so container values are fully loaded —
+                    // shallow promotion leaves Sentinel children which would
+                    // serialize to null and break value/hash comparisons.
+                    if let Err(e) = self.promote_path_deep(&op.path).await {
+                        warn!(
+                            "NACK TRANSACTION: promotion failed for condition at {}: {}",
+                            op.path, e
+                        );
+                        return Some(ServerMessage::nack(
+                            request_id,
+                            error::UNAVAILABLE,
+                            &format!("Failed to load data for condition check: {}", e),
+                        ));
+                    }
                 }
 
                 let path = Path::parse(&op.path);
@@ -263,14 +306,14 @@ impl Database {
         // Validate .value/.priority patterns for all set/update operations
         for op in operations {
             match op.op.as_str() {
-                "s" | "set" => {
+                "s" => {
                     if let Some(ref value) = op.value
                         && let Err(e) = validate_value_priority(value, &op.path)
                     {
                         return Some(ServerMessage::nack(request_id, error::INVALID_DATA, &e));
                     }
                 }
-                "u" | "update" => {
+                "u" => {
                     if let Some(Value::Object(map)) = &op.value {
                         for (key, val) in map {
                             let child_path = format!("{}/{}", op.path.trim_end_matches('/'), key);
@@ -312,7 +355,7 @@ impl Database {
         for op in operations {
             let path = Path::parse(&op.path);
             match op.op.as_str() {
-                "s" | "set" => {
+                "s" => {
                     // A JSON null arrives as no value, and means delete.
                     let value = op.value.clone().unwrap_or(Value::Null);
                     let processed = match process_server_values(value, &op.path, &self.tree) {
@@ -342,7 +385,7 @@ impl Database {
                         changes.push((op.path.clone(), "set".to_string(), Some(processed), None));
                     }
                 }
-                "u" | "update" => {
+                "u" => {
                     if let Some(Value::Object(map)) = &op.value {
                         let mut processed_map = serde_json::Map::new();
                         for (key, val) in map {
@@ -398,7 +441,7 @@ impl Database {
                         }
                     }
                 }
-                "d" | "remove" => {
+                "d" => {
                     let changed = !self.tree.read().unwrap().holds(&path, None);
                     self.tree.write().unwrap().remove(&path);
                     // Clear sentinel tracking at and below the deleted path —

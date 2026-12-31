@@ -20,7 +20,22 @@ pub const MAX_QUERY_LIMIT: i32 = 10_000;
 pub enum QueryError {
     /// Limit value exceeds MAX_QUERY_LIMIT.
     LimitTooLarge(i32),
+    /// Limit value is below zero.
+    LimitNegative(i32),
 }
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::LimitTooLarge(n) => write!(
+                f,
+                "Query limit {n} exceeds maximum allowed ({MAX_QUERY_LIMIT})"
+            ),
+            QueryError::LimitNegative(n) => write!(f, "Query limit {n} is negative"),
+        }
+    }
+}
+
 use std::cmp::Ordering;
 
 use crate::db::value::{
@@ -252,21 +267,27 @@ impl QueryParams {
         })
     }
 
+    /// Checks that each limit is from 0 to `MAX_QUERY_LIMIT`.
+    pub fn check_limits(&self) -> Result<(), QueryError> {
+        for n in [self.limit_to_first, self.limit_to_last]
+            .into_iter()
+            .flatten()
+        {
+            if n < 0 {
+                return Err(QueryError::LimitNegative(n));
+            }
+            if n > MAX_QUERY_LIMIT {
+                return Err(QueryError::LimitTooLarge(n));
+            }
+        }
+        Ok(())
+    }
+
     /// Convert to a Query.
     ///
-    /// Returns an error if query parameters exceed safety limits (e.g., limit > 10,000).
+    /// Returns an error if a limit is out of range (see `check_limits`).
     pub fn to_query(&self) -> Result<Query, QueryError> {
-        // Validate limits before processing
-        if let Some(n) = self.limit_to_first
-            && n > MAX_QUERY_LIMIT
-        {
-            return Err(QueryError::LimitTooLarge(n));
-        }
-        if let Some(n) = self.limit_to_last
-            && n > MAX_QUERY_LIMIT
-        {
-            return Err(QueryError::LimitTooLarge(n));
-        }
+        self.check_limits()?;
 
         // Determine order by
         let order_by = if let Some(ref child) = self.order_by_child {

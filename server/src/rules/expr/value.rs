@@ -336,6 +336,12 @@ pub fn is_object_sentinel(v: &JsonValue) -> bool {
     matches!(v, JsonValue::String(s) if s == OBJECT_SENTINEL_MARKER)
 }
 
+/// Whether `v`, returned by `snap.val()`, stands for a container. A client can
+/// store a string that reads the same as the marker, and that is still a string.
+fn stands_for_container(snap: &dyn Snapshot, v: &JsonValue) -> Result<bool, NeedsPromotion> {
+    Ok(is_object_sentinel(v) && !snap.is_string()?)
+}
+
 fn call_snapshot_method(
     snap: &dyn Snapshot,
     name: &str,
@@ -343,7 +349,7 @@ fn call_snapshot_method(
 ) -> Result<Value, EvalError> {
     match name {
         "val" => match snap.val()? {
-            Some(v) if is_object_sentinel(&v) => Ok(Value::ObjectSentinel),
+            Some(v) if stands_for_container(snap, &v)? => Ok(Value::ObjectSentinel),
             Some(v) => Ok(Value::from_json(&v)),
             None => Ok(Value::Null),
         },
@@ -364,6 +370,7 @@ fn call_snapshot_method(
                 // hasChildren() with no args - check if value is an object with any children
                 // Returns true if this DataSnapshot contains any children
                 match snap.val()? {
+                    Some(v) if stands_for_container(snap, &v)? => Ok(Value::Bool(snap.exists()?)),
                     Some(serde_json::Value::Object(map)) => Ok(Value::Bool(!map.is_empty())),
                     _ => Ok(Value::Bool(false)),
                 }

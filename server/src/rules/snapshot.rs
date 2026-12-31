@@ -55,8 +55,8 @@ pub trait TreeGetter: Send + Sync {
     /// This materializes the value (creates JsonValue from the tree).
     fn get_value(&self, path: &str) -> Option<JsonValue>;
 
-    /// Returns the raw node value at path without deep-copying children.
-    /// For objects, can be used to check type/existence.
+    /// Returns the raw node value at path without deep-copying children: a
+    /// container can come back with none. Used to check type.
     fn get_node_value(&self, path: &str) -> Option<JsonValue>;
 
     /// Returns true if a node exists at the given path.
@@ -533,6 +533,29 @@ enum UpdateRegion<'a> {
     TreeOnly,
 }
 
+/// What a write leaves at a snapshot's `view_path`.
+enum ViewValue {
+    /// Nothing, or a value over `MAX_VAL_SIZE`.
+    Missing,
+    /// A container that isn't materialized: it is, or is merged with, data in
+    /// the tree. `val()` returns the object marker for it, which is a string,
+    /// so type checks go by this and not by what `val()` returns.
+    Container,
+    /// A primitive, or an object that comes whole from the write.
+    Value(JsonValue),
+}
+
+impl ViewValue {
+    fn of(value: Option<&JsonValue>) -> Self {
+        match value {
+            Some(v) if !v.is_null() && estimate_size(v, 0, MAX_VAL_SIZE) <= MAX_VAL_SIZE => {
+                ViewValue::Value(v.clone())
+            }
+            _ => ViewValue::Missing,
+        }
+    }
+}
+
 impl LazyUpdateSnapshot {
     /// Creates a snapshot at a specific `view_path`. Used by the rules
     /// engine via `NewData::snapshot_at` to materialize ancestor or
@@ -604,6 +627,41 @@ impl LazyUpdateSnapshot {
         }
 
         UpdateRegion::TreeOnly
+    }
+
+    /// Resolves what the write leaves at `view_path`.
+    fn view_value(&self) -> Result<ViewValue, NeedsPromotion> {
+        match self.region() {
+            // Update values are in memory and bounded by the write payload, so
+            // they are returned as they are: `newData.hasChildren()` sees an
+            // actual Object there.
+            UpdateRegion::AtUpdateLeaf { value } => Ok(ViewValue::of(Some(value))),
+            UpdateRegion::InsideUpdateValue { value, trailing } => {
+                Ok(ViewValue::of(descend_into(value, trailing)))
+            }
+            // Something lands below view_path, so it holds a container whatever
+            // the tree has there. Rules that look at its children use
+            // `child(name)` and `has_child(name)`, which don't materialize it.
+            UpdateRegion::Overlay if self.writes_data_at_or_below(&self.view_path) => {
+                Ok(ViewValue::Container)
+            }
+            // Only deletes land below view_path, so what is there stays: a
+            // primitive has no children to lose.
+            UpdateRegion::Overlay | UpdateRegion::TreeOnly => {
+                self.check_tree_promotion(&self.view_path)?;
+                Ok(match self.tree.get_node_value(&self.view_path) {
+                    Some(v) if v.is_object() || v.is_array() => ViewValue::Container,
+                    v => ViewValue::of(v.as_ref()),
+                })
+            }
+        }
+    }
+
+    /// True if an update entry leaves data at or below `path`.
+    fn writes_data_at_or_below(&self, path: &str) -> bool {
+        self.updates.iter().any(|(key, value)| {
+            json_exists(value) && is_path_at_or_above(path, &self.full_update_path(key))
+        })
     }
 
     /// Build a child snapshot at `view_path/name`.
@@ -688,57 +746,11 @@ fn descend_into<'a>(value: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
 
 impl SnapshotTrait for LazyUpdateSnapshot {
     fn val(&self) -> Result<Option<JsonValue>, NeedsPromotion> {
-        match self.region() {
-            UpdateRegion::AtUpdateLeaf { value } => {
-                // Update value is in-memory and bounded by the write payload —
-                // return it directly (matching eager `Snapshot::val()`), so
-                // rules like `newData.hasChildren()` see an actual Object,
-                // not the lazy-tree marker.
-                if value.is_null() || estimate_size(value, 0, MAX_VAL_SIZE) > MAX_VAL_SIZE {
-                    Ok(None)
-                } else {
-                    Ok(Some(value.clone()))
-                }
-            }
-            UpdateRegion::InsideUpdateValue { value, trailing } => {
-                let leaf = descend_into(value, trailing);
-                match leaf {
-                    None => Ok(None),
-                    Some(v) if v.is_null() => Ok(None),
-                    Some(v) => {
-                        if estimate_size(v, 0, MAX_VAL_SIZE) > MAX_VAL_SIZE {
-                            return Ok(None);
-                        }
-                        Ok(Some(v.clone()))
-                    }
-                }
-            }
-            UpdateRegion::Overlay => {
-                // Overlay region: the merged view is tree-children +
-                // update-key contributions. Materializing it would defeat
-                // the laziness, so return the container marker: intended
-                // newData semantics for ancestor containers. Rules that
-                // need to introspect specific children should use
-                // `has_child(name)`, which we resolve without materializing.
-                Ok(Some(JsonValue::String(OBJECT_SENTINEL_MARKER.to_string())))
-            }
-            UpdateRegion::TreeOnly => {
-                self.check_tree_promotion(&self.view_path)?;
-                let v = self.tree.get_value(&self.view_path);
-                match v {
-                    None => Ok(None),
-                    Some(v) if v.is_object() || v.is_array() => {
-                        Ok(Some(JsonValue::String(OBJECT_SENTINEL_MARKER.to_string())))
-                    }
-                    Some(v) => {
-                        if estimate_size(&v, 0, MAX_VAL_SIZE) > MAX_VAL_SIZE {
-                            return Ok(None);
-                        }
-                        Ok(Some(v))
-                    }
-                }
-            }
-        }
+        Ok(match self.view_value()? {
+            ViewValue::Missing => None,
+            ViewValue::Container => Some(JsonValue::String(OBJECT_SENTINEL_MARKER.to_string())),
+            ViewValue::Value(v) => Some(v),
+        })
     }
 
     fn exists(&self) -> Result<bool, NeedsPromotion> {
@@ -751,18 +763,8 @@ impl SnapshotTrait for LazyUpdateSnapshot {
                 // Exists if any update writes a non-null value at-or-below
                 // view_path OR the tree has the path. Updates are checked
                 // first so a write's ancestors resolve without tree access.
-                let view = self.view_path.as_str();
-                for (key, value) in self.updates.iter() {
-                    if !json_exists(value) {
-                        continue;
-                    }
-                    let full = self.full_update_path(key);
-                    if full == view
-                        || full.starts_with(view)
-                            && (view.is_empty() || full.as_bytes().get(view.len()) == Some(&b'/'))
-                    {
-                        return Ok(true);
-                    }
+                if self.writes_data_at_or_below(&self.view_path) {
+                    return Ok(true);
                 }
                 self.check_tree_promotion(&self.view_path)?;
                 Ok(self.tree.node_exists(&self.view_path))
@@ -861,15 +863,24 @@ impl SnapshotTrait for LazyUpdateSnapshot {
     }
 
     fn is_string(&self) -> Result<bool, NeedsPromotion> {
-        Ok(matches!(self.val()?, Some(JsonValue::String(_))))
+        Ok(matches!(
+            self.view_value()?,
+            ViewValue::Value(JsonValue::String(_))
+        ))
     }
 
     fn is_number(&self) -> Result<bool, NeedsPromotion> {
-        Ok(matches!(self.val()?, Some(JsonValue::Number(_))))
+        Ok(matches!(
+            self.view_value()?,
+            ViewValue::Value(JsonValue::Number(_))
+        ))
     }
 
     fn is_boolean(&self) -> Result<bool, NeedsPromotion> {
-        Ok(matches!(self.val()?, Some(JsonValue::Bool(_))))
+        Ok(matches!(
+            self.view_value()?,
+            ViewValue::Value(JsonValue::Bool(_))
+        ))
     }
 
     fn get_priority(&self) -> Result<Option<JsonValue>, NeedsPromotion> {

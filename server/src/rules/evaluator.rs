@@ -291,7 +291,10 @@ impl Evaluator {
             let write_ctx = RulesContext {
                 auth: ctx.auth.clone(),
                 root_tree: ctx.root_tree.clone(),
-                path: ctx.path.clone(),
+                // Built from the segments, so the paths of the children built
+                // from it are the ones storage uses, however the client wrote
+                // the path.
+                path: rule_path(&segments),
                 new_data: Some(new_data.clone()),
                 is_volatile: ctx.is_volatile,
                 database_id: ctx.database_id.clone(),
@@ -555,6 +558,12 @@ impl Evaluator {
     }
 }
 
+/// The path of a list of segments, in the form snapshots use: a leading slash,
+/// no trailing one, and an empty string for the root.
+fn rule_path(segments: &[&str]) -> String {
+    segments.iter().flat_map(|s| ["/", s]).collect()
+}
+
 /// Checks if the auth context grants admin access (bypasses all rules).
 fn is_admin(auth: &Option<Arc<AuthInfo>>) -> bool {
     match auth {
@@ -685,6 +694,36 @@ mod tests {
             ..Default::default()
         };
         assert!(!eval.can_write(&ctx).unwrap());
+    }
+
+    #[test]
+    fn test_write_validates_children_under_a_trailing_slash() {
+        let eval = make_rules(
+            r#"{"rules": {"a": {"b": {
+                ".write": true,
+                "c": { ".validate": "newData.isNumber()" }
+            }}}}"#,
+        );
+        for path in ["/a/b", "/a/b/", "a/b/"] {
+            for (value, allowed) in [
+                (serde_json::json!(1), true),
+                (serde_json::json!("x"), false),
+            ] {
+                let value = serde_json::json!({ "c": value });
+                let updates = value.as_object().unwrap().clone();
+                for new_data in [
+                    set_at(path, value.clone()),
+                    Some(NewData::from_update(path.to_string(), updates)),
+                ] {
+                    let ctx = RulesContext {
+                        path: path.to_string(),
+                        new_data,
+                        ..Default::default()
+                    };
+                    assert_eq!(eval.can_write(&ctx).unwrap(), allowed, "{value} at {path}");
+                }
+            }
+        }
     }
 
     // Firebase evaluates an array as an integer-keyed object, so rules written

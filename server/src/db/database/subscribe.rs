@@ -11,7 +11,41 @@ pub(super) fn stores_nothing(value: &Value) -> bool {
     }
 }
 
+/// The NACK for a query whose limit is out of range, sent before the rules see
+/// the query: they compare the number the client sent.
+fn nack_invalid_limit(request_id: &str, query: Option<&QueryParams>) -> Option<ServerMessage> {
+    let e = query?.check_limits().err()?;
+    Some(ServerMessage::nack(
+        request_id,
+        error::INVALID_DATA,
+        &e.to_string(),
+    ))
+}
+
 impl Database {
+    /// The NACK for a read that would load `path` when its blob subtree is over
+    /// the read size limit, or None if it can be loaded.
+    pub(super) async fn nack_oversized_read(
+        &self,
+        client_id: &str,
+        request_id: &str,
+        path: &str,
+    ) -> Option<ServerMessage> {
+        if !self.blob_subtree_exceeds_limit(path).await {
+            return None;
+        }
+        warn!(
+            "NACK {}: read of {} rejected for client {} — blob subtree exceeds size limit",
+            self.id, path, client_id
+        );
+        self.metrics.record_size_rejection();
+        Some(ServerMessage::nack(
+            request_id,
+            error::RESPONSE_TOO_LARGE,
+            "Subtree too large to read",
+        ))
+    }
+
     // =========================================================================
     // Subscribe/Unsubscribe
     // =========================================================================
@@ -38,6 +72,9 @@ impl Database {
 
         // Parse query parameters (only build rules query HashMap if rules use query.*)
         let query_params = QueryParams::from_message(msg);
+        if let Some(nack) = nack_invalid_limit(request_id, query_params.as_ref()) {
+            return Some(nack);
+        }
         let rules_query = if self.rules_use_query() {
             query_params.as_ref().map(|qp| qp.to_rules_query())
         } else {
@@ -62,18 +99,11 @@ impl Database {
         // Pre-check: if the path needs promotion and the blob subtree is massive,
         // reject before loading into memory.
         if self.has_sentinel_at_or_below(path_str)
-            && self.blob_subtree_exceeds_limit(path_str).await
+            && let Some(nack) = self
+                .nack_oversized_read(client_id, request_id, path_str)
+                .await
         {
-            warn!(
-                "NACK {}: read of {} rejected for client {} — blob subtree exceeds size limit",
-                self.id, path_str, client_id
-            );
-            self.metrics.record_size_rejection();
-            return Some(ServerMessage::nack(
-                request_id,
-                error::RESPONSE_TOO_LARGE,
-                "Subtree too large to read",
-            ));
+            return Some(nack);
         }
 
         // Deep promote: ensure the entire subtree is Sentinel-free.
@@ -106,11 +136,11 @@ impl Database {
                 .subscribe(client_id, path_str, query_params.as_ref(), conn)
             {
                 Ok(id) => id,
-                Err(SubscribeError::Query(QueryError::LimitTooLarge(n))) => {
+                Err(SubscribeError::Query(e)) => {
                     return Some(ServerMessage::nack(
                         request_id,
                         error::INVALID_DATA,
-                        &format!("Query limit {} exceeds maximum allowed (10000)", n),
+                        &e.to_string(),
                     ));
                 }
                 Err(SubscribeError::TooManySubscriptions { limit }) => {
@@ -262,9 +292,14 @@ impl Database {
             ));
         }
 
+        let query_params = QueryParams::from_message(msg);
+        if let Some(nack) = nack_invalid_limit(request_id, query_params.as_ref()) {
+            return Some(nack);
+        }
+
         // Only build query HashMap if rules reference query.*
         let rules_query = if self.rules_use_query() {
-            QueryParams::from_message(msg).map(|qp| qp.to_rules_query())
+            query_params.as_ref().map(|qp| qp.to_rules_query())
         } else {
             None
         };
@@ -293,18 +328,11 @@ impl Database {
         // Pre-check: if the path needs promotion and the blob subtree is massive,
         // reject before loading into memory.
         if self.has_sentinel_at_or_below(path_str)
-            && self.blob_subtree_exceeds_limit(path_str).await
+            && let Some(nack) = self
+                .nack_oversized_read(client_id, request_id, path_str)
+                .await
         {
-            warn!(
-                "NACK {}: read of {} rejected for client {} — blob subtree exceeds size limit",
-                self.id, path_str, client_id
-            );
-            self.metrics.record_size_rejection();
-            return Some(ServerMessage::nack(
-                request_id,
-                error::RESPONSE_TOO_LARGE,
-                "Subtree too large to read",
-            ));
+            return Some(nack);
         }
 
         // Deep promote: ensure the entire subtree is Sentinel-free.
@@ -318,19 +346,16 @@ impl Database {
             ));
         }
 
-        // Parse query parameters
-        let query_params = QueryParams::from_message(msg);
-
         // OPTIMIZATION: Use ArcValue directly to avoid to_value() copy in all cases.
         let arc_value = if let Some(params) = &query_params {
             // Validate and convert query params
             let query = match params.to_query() {
                 Ok(q) => q,
-                Err(QueryError::LimitTooLarge(n)) => {
+                Err(e) => {
                     return Some(ServerMessage::nack(
                         request_id,
                         error::INVALID_DATA,
-                        &format!("Query limit {} exceeds maximum allowed (10000)", n),
+                        &e.to_string(),
                     ));
                 }
             };
