@@ -534,6 +534,158 @@ fn test_on_disconnect_caps_per_client() {
     })
 }
 
+fn on_disconnect_msg(action: &str, path: &str, value: Option<Value>) -> ClientMessage {
+    ClientMessage {
+        op: op::ON_DISCONNECT.to_string(),
+        path: Some(path.to_string()),
+        action: Some(action.to_string()),
+        value,
+        request_id: Some("r1".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Registers an onDisconnect write for `client1` and expects it to be accepted.
+async fn register_on_disconnect(db: &mut Database, action: &str, path: &str, value: Option<Value>) {
+    let resp = db
+        .handle_on_disconnect("client1", &on_disconnect_msg(action, path, value))
+        .await
+        .expect("resp");
+    assert!(
+        resp.nack.is_none(),
+        "{} should be accepted: {:?}",
+        path,
+        resp
+    );
+}
+
+#[test]
+fn test_on_disconnect_checks_rules_again_when_it_fires() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                "mine": {"$uid": {".write": "auth.uid === $uid"}},
+                "room": {".write": "root.child('open').val() === true"},
+                "open": {".write": true},
+                "log": {".write": true},
+            }}))
+            .unwrap(),
+        );
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", Some(authed("alice")), "conn1", conn);
+        db.tree.write().unwrap().set_str("/open", json!(true));
+
+        register_on_disconnect(&mut db, "s", "/mine/alice", Some(json!("bye"))).await;
+        register_on_disconnect(&mut db, "u", "/room", Some(json!({"left": true}))).await;
+        register_on_disconnect(&mut db, "s", "/log", Some(json!("still runs"))).await;
+
+        // The client signs in as somebody else, and the room closes.
+        db.handle_auth_update("client1", Some(authed("bob"))).await;
+        db.tree.write().unwrap().set_str("/open", json!(false));
+        db.handle_disconnect("client1").await;
+
+        let get = |path: &str| db.tree.read().unwrap().get_value_str(path);
+        assert_eq!(get("/mine/alice"), None, "refused: the uid changed");
+        assert_eq!(get("/room"), None, "refused: the room closed");
+        assert_eq!(get("/log"), Some(json!("still runs")));
+        assert!(db.clients.is_empty() && db.on_disconnect.is_empty());
+    })
+}
+
+#[test]
+fn test_on_disconnect_rules_see_the_auth_and_value_of_the_moment() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        db.set_rules(
+            crate::rules::parse_rules(&json!({"rules": {
+                "count": {
+                    ".write": "auth.uid === 'alice'",
+                    ".validate": "newData.isNumber() && newData.val() <= 10"
+                },
+                "seen": {".write": true, ".validate": "newData.isNumber()"},
+            }}))
+            .unwrap(),
+        );
+        for (count, expected) in [(4, 9), (8, 8)] {
+            let (conn, _messages) = MockConnection::new();
+            db.add_client_internal("client1", Some(authed("alice")), "conn1", conn);
+            db.tree.write().unwrap().set_str("/count", json!(0));
+
+            // The rules judge the number, not the placeholder standing in for it.
+            let increment = json!({".sv": {"increment": 5}});
+            register_on_disconnect(&mut db, "s", "/count", Some(increment)).await;
+            let timestamp = json!({".sv": "timestamp"});
+            register_on_disconnect(&mut db, "s", "/seen", Some(timestamp)).await;
+
+            // 4 + 5 is within the limit when the write fires, 8 + 5 isn't.
+            db.tree.write().unwrap().set_str("/count", json!(count));
+            db.handle_disconnect("client1").await;
+            assert_eq!(
+                db.tree.read().unwrap().get_value_str("/count"),
+                Some(json!(expected))
+            );
+        }
+    })
+}
+
+#[test]
+fn test_on_disconnect_refuses_an_unknown_server_value() {
+    block_on(async {
+        let mut db = Database::new("test".to_string(), "test-project".to_string(), true);
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let msg = on_disconnect_msg("s", "/a", Some(json!({".sv": "nonsense"})));
+        let resp = db.handle_on_disconnect("client1", &msg).await.unwrap();
+        assert_eq!(resp.error.as_deref(), Some(error::INVALID_DATA));
+    })
+}
+
+#[test]
+fn test_on_disconnect_set_null_removes_the_data() {
+    // A null value reaches the database as no value at all.
+    block_on(async {
+        let raw = br#"{"t":"d","d":{"r":1,"a":"o","b":{"p":"/online/me","d":null}}}"#;
+        let mut adapter = crate::transport::firebase_adapter::FirebaseAdapter::new("p", "h");
+        adapter.set_joined();
+        let (msg, _) = adapter.handle_incoming_frame(raw).unwrap();
+        let msg = msg.unwrap();
+
+        let (mut db, _temp_dir) =
+            make_blob_backed_db(json!({"online": {"me": true, "you": true}})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let resp = db.handle_on_disconnect("client1", &msg).await.unwrap();
+        assert!(resp.nack.is_none());
+        db.handle_disconnect("client1").await;
+
+        db.promote_path_deep("/online").await.unwrap();
+        assert_eq!(
+            db.tree.read().unwrap().get_value_str("/online"),
+            Some(json!({"you": true}))
+        );
+    })
+}
+
+#[test]
+fn test_on_disconnect_increment_adds_to_data_not_in_memory() {
+    block_on(async {
+        let (mut db, _temp_dir) = make_blob_backed_db(json!({"visits": 100, "u": {"n": 7}})).await;
+        let (conn, _messages) = MockConnection::new();
+        db.add_client_internal("client1", None, "conn1", conn);
+        let increment = json!({".sv": {"increment": 1}});
+        register_on_disconnect(&mut db, "s", "/visits", Some(increment.clone())).await;
+        register_on_disconnect(&mut db, "u", "/u", Some(json!({"n": increment}))).await;
+        force_evict(&mut db, "/visits");
+        force_evict(&mut db, "/u");
+        db.handle_disconnect("client1").await;
+
+        let get = |path: &str| db.tree.read().unwrap().get_value_str(path);
+        assert_eq!(get("/visits"), Some(json!(101)));
+        assert_eq!(get("/u/n"), Some(json!(8)));
+    })
+}
+
 #[test]
 fn test_events_escape_quotes_and_backslashes_in_paths() {
     block_on(async {

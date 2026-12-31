@@ -362,3 +362,89 @@ fn test_on_disconnect_update_blob_backed_preserves_existing_fields() {
         );
     });
 }
+
+// =============================================================================
+// Server values and rules when the write fires
+// =============================================================================
+
+#[test]
+fn test_on_disconnect_set_resolves_server_values_when_it_fires() {
+    run_test(|| async {
+        let server = TestServer::new();
+        let mut client1 = server.client();
+        client1.connect("ondisconnect-sv-set").await;
+
+        client1
+            .on_disconnect_set("/lastSeen", json!({".sv": "timestamp"}))
+            .await
+            .expect("register timestamp");
+        client1
+            .on_disconnect_set("/visits", json!({".sv": {"increment": 5}}))
+            .await
+            .expect("register increment");
+
+        // Both must be worked out at the disconnect, not now.
+        client1.set("/visits", 100).await.expect("set visits");
+        glommio::timer::sleep(Duration::from_millis(50)).await;
+        let before_disconnect = now_ms();
+        client1.disconnect().await;
+        glommio::timer::sleep(Duration::from_millis(100)).await;
+
+        let mut client2 = server.client();
+        client2.connect("ondisconnect-sv-set").await;
+        let last_seen = client2.once("/lastSeen").await.expect("once lastSeen");
+        let last_seen = last_seen.as_i64().expect("a number, not the placeholder");
+        assert!(
+            (before_disconnect..=now_ms()).contains(&last_seen),
+            "{} should be the time of the disconnect, which was after {}",
+            last_seen,
+            before_disconnect
+        );
+        assert_eq!(client2.once("/visits").await.unwrap(), json!(105));
+    });
+}
+
+#[test]
+fn test_on_disconnect_update_resolves_server_values_when_it_fires() {
+    run_test(|| async {
+        let server = TestServer::new();
+        let mut watcher = server.client();
+        watcher.connect("ondisconnect-sv-update").await;
+        watcher.set("/u/count", 1).await.expect("set");
+        watcher.subscribe("/u", &["value"]).await.expect("sub");
+        watcher.clear_events().await;
+
+        let mut client1 = server.client();
+        client1.connect("ondisconnect-sv-update").await;
+        client1
+            .on_disconnect_update(
+                "/u",
+                json!({
+                    "count": {".sv": {"increment": 2}},
+                    "at/last": {".sv": "timestamp"},
+                    "online": false,
+                }),
+            )
+            .await
+            .expect("register update");
+        client1.disconnect().await;
+        glommio::timer::sleep(Duration::from_millis(200)).await;
+
+        let value = watcher.once("/u").await.expect("once");
+        assert_eq!(value["count"], json!(3));
+        assert_eq!(value["online"], json!(false));
+        assert!(value["at"]["last"].is_i64(), "got {}", value);
+
+        // Subscribers get the resolved values too, never the placeholders.
+        let events = serde_json::to_string(&watcher.events().await).unwrap();
+        assert!(events.contains("online"), "no event arrived: {}", events);
+        assert!(!events.contains(".sv"), "placeholder sent: {}", events);
+    });
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}

@@ -1,5 +1,25 @@
 use super::*;
 
+/// Why an onDisconnect write can't be made.
+pub(super) enum OnDisconnectRefusal {
+    /// A server value in it isn't one Lark knows.
+    InvalidValue(String),
+    /// The data an increment adds to couldn't be read.
+    LoadFailed(String),
+    /// The rules don't allow it.
+    Denied,
+}
+
+impl std::fmt::Display for OnDisconnectRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidValue(e) => write!(f, "invalid server value: {}", e),
+            Self::LoadFailed(e) => write!(f, "couldn't read the data to increment: {}", e),
+            Self::Denied => write!(f, "denied by the rules"),
+        }
+    }
+}
+
 impl Database {
     // =========================================================================
     // OnDisconnect
@@ -67,24 +87,22 @@ impl Database {
                     ));
                 }
 
-                // 2. Security rules. Evaluate onDisconnect writes
-                //    against rules when they're established, using the
-                //    registering client's auth — do the same so a deferred write
-                //    can't reach a path the client isn't allowed to write.
-                let new_data = match (action, msg.value.clone()) {
-                    ("s", Some(v)) => Some(NewData::from_set(path_str.to_string(), v)),
-                    ("u", Some(Value::Object(map))) => {
-                        Some(NewData::from_update(path_str.to_string(), map))
-                    }
-                    _ => None,
-                };
-                if !self.can_write(client_id, path_str, new_data).await {
-                    self.metrics.record_permission_denial();
-                    return Some(ServerMessage::nack(
-                        request_id,
-                        error::PERMISSION_DENIED,
-                        "write permission denied",
-                    ));
+                // 2. Server values and security rules, judged as if the client
+                //    disconnected now. Both are worked out again when the write
+                //    fires (handle_disconnect), so the write is kept as sent.
+                if let Err(refusal) = self
+                    .prepare_on_disconnect_write(client_id, path_str, action, msg.value.clone())
+                    .await
+                {
+                    let (code, message) = match refusal {
+                        OnDisconnectRefusal::InvalidValue(e) => (error::INVALID_DATA, e),
+                        OnDisconnectRefusal::LoadFailed(e) => (error::UNAVAILABLE, e),
+                        OnDisconnectRefusal::Denied => (
+                            error::PERMISSION_DENIED,
+                            "write permission denied".to_string(),
+                        ),
+                    };
+                    return Some(ServerMessage::nack(request_id, code, &message));
                 }
 
                 // Bound the per-client onDisconnect state — both action count
@@ -144,6 +162,63 @@ impl Database {
         }
 
         Some(ServerMessage::ack(request_id))
+    }
+
+    /// Resolve the server values in an onDisconnect write against the data as it
+    /// is now, and check the result against the rules with the client's current
+    /// auth. Returns the value to write.
+    pub(super) async fn prepare_on_disconnect_write(
+        &mut self,
+        client_id: &str,
+        path: &str,
+        action: &str,
+        value: Option<Value>,
+    ) -> Result<Option<Value>, OnDisconnectRefusal> {
+        // An increment adds to what is in the tree, so load what isn't there yet.
+        let mut to_load = Vec::new();
+        if let Some(value) = &value
+            && self.is_blob_backed()
+            && has_increment(value)
+        {
+            increment_paths(value, path, &mut to_load);
+            let tree = self.tree.read().unwrap();
+            to_load.retain(|path| !tree.node_is_loaded(path));
+        }
+        for increment_path in to_load {
+            self.promote_path(&increment_path)
+                .await
+                .map_err(OnDisconnectRefusal::LoadFailed)?;
+        }
+
+        let (value, new_data) = match (action, value) {
+            ("s" | "set", value) => {
+                // A set to null arrives with no value: it removes the data.
+                let value = value.unwrap_or(Value::Null);
+                let (value, _) = process_server_values(value, path, &self.tree)
+                    .map_err(OnDisconnectRefusal::InvalidValue)?;
+                let new_data = NewData::from_set(path.to_string(), value.clone());
+                (Some(value), Some(new_data))
+            }
+            ("u" | "update", Some(Value::Object(updates))) => {
+                let base = path.trim_end_matches('/');
+                let mut resolved = serde_json::Map::new();
+                for (key, value) in updates {
+                    let (value, _) =
+                        process_server_values(value, &format!("{}/{}", base, key), &self.tree)
+                            .map_err(OnDisconnectRefusal::InvalidValue)?;
+                    resolved.insert(key, value);
+                }
+                let new_data = NewData::from_update(path.to_string(), resolved.clone());
+                (Some(Value::Object(resolved)), Some(new_data))
+            }
+            (_, value) => (value, None),
+        };
+
+        if !self.can_write(client_id, path, new_data).await {
+            self.metrics.record_permission_denial();
+            return Err(OnDisconnectRefusal::Denied);
+        }
+        Ok(value)
     }
 
     // =========================================================================

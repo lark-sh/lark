@@ -586,9 +586,33 @@ impl Database {
             client_id, self.id
         );
 
-        // Execute disconnect hooks
+        // Run the client's onDisconnect writes. The client stays in
+        // `self.clients` until they are done, because the rules need its auth.
         if let Some(actions) = self.on_disconnect.remove(client_id) {
-            for action in actions {
+            let total = actions.len();
+            let mut skipped = 0;
+            let mut first_skipped = None;
+            for mut action in actions {
+                // Data, rules and auth may all have changed since the write was
+                // registered. One that can't be made now doesn't stop the rest.
+                match self
+                    .prepare_on_disconnect_write(
+                        client_id,
+                        &action.path,
+                        &action.action,
+                        action.value.take(),
+                    )
+                    .await
+                {
+                    Ok(value) => action.value = value,
+                    Err(refusal) => {
+                        skipped += 1;
+                        first_skipped
+                            .get_or_insert_with(|| format!("{}: {}", action.path, refusal));
+                        continue;
+                    }
+                }
+
                 let path = Path::parse(&action.path);
                 match action.action.as_str() {
                     "set" | "s" => {
@@ -679,6 +703,12 @@ impl Database {
                     }
                     _ => {}
                 }
+            }
+            if let Some(first) = first_skipped {
+                warn!(
+                    "{}: skipped {} of {} onDisconnect writes for client {} (first: {})",
+                    self.id, skipped, total, client_id, first
+                );
             }
         }
 
