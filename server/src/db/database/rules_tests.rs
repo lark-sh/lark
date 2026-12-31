@@ -741,3 +741,63 @@ fn a_path_outside_the_rules_isnt_checked_by_its_ancestors_children() {
         );
     })
 }
+
+#[test]
+fn a_set_or_update_loads_the_values_it_increments() {
+    block_on(async {
+        let add = |n: i32| json!({".sv": {"increment": n}});
+        let rules = json!({
+            ".write": true,
+            "capped": {".validate": "newData.val() <= 10"}
+        });
+        let data = json!({"n": 41, "deep": {"a": {"n": 5}, "b": 7}, "capped": 9, "s": "text"});
+        for (msg, expected) in [
+            (json!({"o": "s", "p": "/n", "v": add(1)}), json!({"/n": 42})),
+            (
+                json!({"o": "u", "p": "/", "v": {"n": add(-1)}}),
+                json!({"/n": 40}),
+            ),
+            (
+                json!({"o": "u", "p": "/", "v": {"deep/a/n": add(1), "deep/b": add(2)}}),
+                json!({"/deep/a/n": 6, "/deep/b": 9}),
+            ),
+            (
+                json!({"o": "s", "p": "/deep", "v": {"a": {"n": add(1)}, "c": 1}}),
+                json!({"/deep": {"a": {"n": 6}, "c": 1}}),
+            ),
+            (json!({"o": "s", "p": "/s", "v": add(3)}), json!({"/s": 3})),
+            (
+                json!({"o": "s", "p": "/new", "v": add(3)}),
+                json!({"/new": 3}),
+            ),
+        ] {
+            for mut f in [
+                Fixture::new(rules.clone(), data.clone()),
+                Fixture::on_blob(rules.clone(), data.clone()).await,
+            ] {
+                assert_eq!(f.send(msg.clone()).await, OK, "{msg}");
+                for (path, value) in expected.as_object().unwrap() {
+                    assert_eq!(&f.stored(path), value, "{msg} at {path}");
+                }
+            }
+        }
+
+        // The rules see the sum with the stored value.
+        for msg in [
+            json!({"o": "s", "p": "/capped", "v": add(2)}),
+            json!({"o": "u", "p": "/", "v": {"capped": add(2)}}),
+        ] {
+            let mut f = Fixture::on_blob(rules.clone(), data.clone()).await;
+            assert_eq!(f.send(msg.clone()).await, DENIED, "{msg}");
+        }
+
+        // One request can only load so many.
+        let many: serde_json::Map<String, Value> =
+            (0..1001).map(|i| (format!("c{i}"), add(1))).collect();
+        for op in ["s", "u"] {
+            let mut f = Fixture::on_blob(rules.clone(), data.clone()).await;
+            let msg = json!({"o": op, "p": "/deep", "v": many});
+            assert_eq!(f.send(msg).await, "payload_too_large", "{op}");
+        }
+    })
+}

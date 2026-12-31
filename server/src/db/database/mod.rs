@@ -1194,6 +1194,19 @@ fn process_server_values_after(
     process_server_values_recursive(value, base_path, &current).map(|(value, _)| value)
 }
 
+/// Whether `value` increments anything. Most writes don't, and this finds that
+/// out without building a path.
+fn has_increment(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => match map.get(".sv") {
+            Some(sv) if map.len() == 1 => sv.get("increment").is_some(),
+            _ => map.values().any(has_increment),
+        },
+        Value::Array(items) => items.iter().any(has_increment),
+        _ => false,
+    }
+}
+
 /// Adds the paths at or below `path` that `value` increments to `paths`.
 fn increment_paths(value: &Value, path: &str, paths: &mut Vec<String>) {
     let mut add = |key: &str, child: &Value| {

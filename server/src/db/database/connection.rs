@@ -206,47 +206,13 @@ impl Database {
             }
         }
 
-        // Increments add to the stored value, so it has to be in memory. This is
-        // ahead of the permission check, which needs the sums, so the number of
-        // loads is capped like the number of operations.
-        if self.is_blob_backed() {
-            let mut increments = Vec::new();
-            for op in operations.iter().filter(|op| op.op != "c") {
-                if let Some(value) = &op.value {
-                    increment_paths(value, &op.path, &mut increments);
-                }
-            }
-            {
-                let tree = self.tree.read().unwrap();
-                increments.retain(|path| !tree.node_is_loaded(path));
-            }
-            if increments.len() > max_ops {
-                warn!(
-                    "NACK {}: transaction increments {} values that aren't loaded, exceeds cap {}",
-                    self.id,
-                    increments.len(),
-                    max_ops
-                );
-                self.record_nacked_write(client_id, request_id);
-                return Some(ServerMessage::nack(
-                    request_id,
-                    error::PAYLOAD_TOO_LARGE,
-                    &format!(
-                        "transaction exceeds {} increments of unloaded data",
-                        max_ops
-                    ),
-                ));
-            }
-            if !self
-                .load_for_rules("increment", "transaction", increments, &mut 0)
-                .await
-            {
-                return Some(ServerMessage::nack(
-                    request_id,
-                    error::UNAVAILABLE,
-                    "Failed to load data for increment",
-                ));
-            }
+        let written = operations.iter().filter(|op| op.op != "c");
+        let written = written.filter_map(|op| Some((op.path.as_str(), op.value.as_ref()?)));
+        if let Some(nack) = self
+            .load_for_increments(client_id, request_id, written)
+            .await
+        {
+            return Some(nack);
         }
 
         // Resolve server values and merge the operations, in order, into what
