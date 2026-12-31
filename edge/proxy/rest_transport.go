@@ -152,12 +152,11 @@ func (t *RESTTransport) Send(data []byte, reliable bool) error {
 		return nil
 	}
 
-	// Route to the waiting channel
+	// Route to the waiting channel.
+	// Holding the lock keeps Close from closing the channel in between.
 	t.responsesMu.Lock()
-	ch, ok := t.responses[requestID]
-	t.responsesMu.Unlock()
-
-	if ok {
+	defer t.responsesMu.Unlock()
+	if ch, ok := t.responses[requestID]; ok {
 		select {
 		case ch <- data:
 		default:
@@ -174,12 +173,12 @@ func (t *RESTTransport) Send(data []byte, reliable bool) error {
 // Close closes the transport
 func (t *RESTTransport) Close() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if t.closed {
+		t.mu.Unlock()
 		return nil
 	}
 	t.closed = true
+	t.mu.Unlock()
 
 	// Close all waiting response channels
 	t.responsesMu.Lock()
@@ -218,12 +217,17 @@ func (t *RESTTransport) LastActive() time.Time {
 	return t.lastActive
 }
 
-// RegisterRequest creates a channel to wait for a response with the given request ID
+// RegisterRequest creates a channel to wait for a response with the given request ID.
+// The channel is closed if the transport is, since no response will come.
 func (t *RESTTransport) RegisterRequest(requestID string) chan []byte {
 	ch := make(chan []byte, 1)
 	t.responsesMu.Lock()
+	defer t.responsesMu.Unlock()
+	if t.IsClosed() {
+		close(ch)
+		return ch
+	}
 	t.responses[requestID] = ch
-	t.responsesMu.Unlock()
 	return ch
 }
 

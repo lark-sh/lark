@@ -38,6 +38,7 @@
 //
 // Client outbox (per-connection buffer between the backend and a slow client):
 //   - CLIENT_OUTBOX_MAX_BYTES: Bytes queued for one client before it is dropped (default: 256MB)
+//   - CLIENT_PREROUTING_MAX_BYTES: Bytes held from one client until it is routed, before it is dropped (default: 64MB)
 //   - CLIENT_OUTBOX_WARN_BYTES: Bytes queued for one client before a WARN is logged (default: 64MB)
 //   - CLIENT_WRITE_DEADLINE: Base time allowed for one write to a client (default: 10s)
 //   - CLIENT_WRITE_MIN_BYTES_PER_SEC: Drain rate below which a client is considered dead (default: 65536)
@@ -111,6 +112,10 @@ type Config struct {
 	ClientOutboxMaxBytes  int64 // Bytes queued for one client before it is dropped (default: 256MB)
 	ClientOutboxWarnBytes int64 // Bytes queued for one client before a WARN is logged (default: 64MB)
 
+	// Bytes held from one client until it is connected to its server, before it
+	// is dropped (default: 64MB). Nothing has been authorized at that point.
+	ClientPreroutingMaxBytes int64
+
 	// Client write deadline. A single write to a client is allowed
 	// ClientWriteDeadline plus len(payload)/ClientWriteMinBytesPerSec, so a
 	// client that is still draining (however slowly) is never dropped for
@@ -181,6 +186,7 @@ func Load() (*Config, error) {
 
 		ClientOutboxMaxBytes:      getEnvInt64("CLIENT_OUTBOX_MAX_BYTES", 256*1024*1024),
 		ClientOutboxWarnBytes:     getEnvInt64("CLIENT_OUTBOX_WARN_BYTES", 64*1024*1024),
+		ClientPreroutingMaxBytes:  getEnvInt64("CLIENT_PREROUTING_MAX_BYTES", 64*1024*1024),
 		ClientWriteDeadline:       getEnvDuration("CLIENT_WRITE_DEADLINE", 10*time.Second),
 		ClientWriteMinBytesPerSec: getEnvInt64("CLIENT_WRITE_MIN_BYTES_PER_SEC", 64*1024),
 

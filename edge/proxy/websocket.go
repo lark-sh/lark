@@ -53,6 +53,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -67,8 +68,8 @@ type WebSocketTransport struct {
 	conn   *websocket.Conn
 	client *ClientConn
 
-	writeMu sync.Mutex
-	closed  bool
+	writeMu sync.Mutex // held during a write
+	closed  atomic.Bool
 }
 
 // NewWebSocketTransport creates a new WebSocket transport
@@ -88,7 +89,7 @@ func (t *WebSocketTransport) Send(data []byte, reliable bool) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 
-	if t.closed {
+	if t.closed.Load() {
 		return nil
 	}
 
@@ -105,17 +106,13 @@ func (t *WebSocketTransport) writeDeadline(payloadLen int) time.Duration {
 	return defaultClientWriteDeadline
 }
 
-// Close closes the connection
+// Close closes the connection, which makes a write in progress fail. It doesn't
+// block: closing a TLS connection can wait for the client to take a last alert.
 func (t *WebSocketTransport) Close() error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	if t.closed {
-		return nil
+	if !t.closed.Swap(true) {
+		go t.conn.Close()
 	}
-	t.closed = true
-
-	return t.conn.Close()
+	return nil
 }
 
 // TransportType returns the transport protocol type
@@ -172,7 +169,7 @@ func (t *WebSocketTransport) pingLoop() {
 		select {
 		case <-ticker.C:
 			t.writeMu.Lock()
-			if t.closed {
+			if t.closed.Load() {
 				t.writeMu.Unlock()
 				return
 			}
@@ -194,6 +191,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Extract project ID (and optional database ID) from subdomain
+	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
+	if projectID == "" {
+		logger.Warn("WS no project ID in request", "host", r.Host)
+		conn.Close()
+		return
+	}
+
 	transport := NewWebSocketTransport(conn)
 	clientID := s.allocateClientID()
 	if clientID == 0 {
@@ -204,14 +209,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	client := newClientConn(s, clientID, transport, ProtocolLark)
 	transport.SetClient(client)
 
-	// Extract project ID (and optional database ID) from subdomain
-	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
 	client.projectID = projectID
-	if client.projectID == "" {
-		logger.Warn("WS no project ID in request", "host", r.Host)
-		conn.Close()
-		return
-	}
 	if subdomainDB != "" {
 		client.databaseID = subdomainDB
 	}
@@ -251,6 +249,18 @@ func (s *Server) handleFirebaseWebSocket(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Extract project ID (and optional database ID) from hostname or ns= query param
+	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
+	if projectID == "" {
+		// Fall back to ns= query param
+		projectID = r.URL.Query().Get("ns")
+	}
+	if projectID == "" {
+		logger.Warn("Firebase WS no project ID in request")
+		conn.Close()
+		return
+	}
+
 	transport := NewWebSocketTransport(conn)
 	clientID := s.allocateClientID()
 	if clientID == 0 {
@@ -264,21 +274,9 @@ func (s *Server) handleFirebaseWebSocket(w http.ResponseWriter, r *http.Request)
 	// Store hostname for metadata
 	client.hostname = r.Host
 
-	// Extract project ID (and optional database ID) from hostname or ns= query param
-	projectID, subdomainDB := s.extractProjectAndDatabase(r.Host)
 	client.projectID = projectID
-	if client.projectID == "" {
-		// Fall back to ns= query param
-		client.projectID = r.URL.Query().Get("ns")
-	}
 	if subdomainDB != "" {
 		client.databaseID = subdomainDB
-	}
-
-	if client.projectID == "" {
-		logger.Warn("Firebase WS no project ID in request")
-		conn.Close()
-		return
 	}
 
 	// Start fetching project config immediately (async)

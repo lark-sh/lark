@@ -194,8 +194,8 @@ func TestClientFirebaseAuthMessage(t *testing.T) {
 	client.handleFirebaseMessage(authMsg)
 
 	// Auth token should be extracted
-	if client.authToken != "test-token" {
-		t.Errorf("authToken: got %q, want %q", client.authToken, "test-token")
+	if req, err := client.parseAuthRequest(authMsg); err != nil || req.token != "test-token" {
+		t.Errorf("token: got %q (err %v), want %q", req.token, err, "test-token")
 	}
 
 	// Auth message should be buffered (backend still needs it)
@@ -600,8 +600,8 @@ func TestClientLarkAuthMessage(t *testing.T) {
 	client.handleLarkMessage(authMsg)
 
 	// Check that token was extracted
-	if client.authToken != "late-auth-token" {
-		t.Errorf("authToken: got %q, want %q", client.authToken, "late-auth-token")
+	if req, err := client.parseAuthRequest(authMsg); err != nil || req.token != "late-auth-token" {
+		t.Errorf("token: got %q (err %v), want %q", req.token, err, "late-auth-token")
 	}
 }
 
@@ -624,8 +624,8 @@ func TestClientFirebaseAuthMessageExtractsToken(t *testing.T) {
 	client.handleFirebaseMessage(authMsg)
 
 	// Check that token was extracted
-	if client.authToken != "firebase-auth-token" {
-		t.Errorf("authToken: got %q, want %q", client.authToken, "firebase-auth-token")
+	if req, err := client.parseAuthRequest(authMsg); err != nil || req.token != "firebase-auth-token" {
+		t.Errorf("token: got %q (err %v), want %q", req.token, err, "firebase-auth-token")
 	}
 }
 
@@ -667,9 +667,9 @@ func TestClientIsAuthMessageLark(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := client.isAuthMessage(tt.data)
+			result := client.authAction(tt.data) != ""
 			if result != tt.expected {
-				t.Errorf("isAuthMessage: got %v, want %v", result, tt.expected)
+				t.Errorf("authAction: got %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -701,6 +701,14 @@ func TestClientIsAuthMessageFirebase(t *testing.T) {
 			expected: true,
 		},
 		{
+			name: "unauth message",
+			data: testutil.MustMarshalJSON(map[string]interface{}{
+				"t": "d",
+				"d": map[string]interface{}{"a": "unauth", "r": 1, "b": map[string]interface{}{}},
+			}),
+			expected: true,
+		},
+		{
 			name: "query message",
 			data: testutil.MustMarshalJSON(map[string]interface{}{
 				"t": "d",
@@ -720,9 +728,9 @@ func TestClientIsAuthMessageFirebase(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := client.isAuthMessage(tt.data)
+			result := client.authAction(tt.data) != ""
 			if result != tt.expected {
-				t.Errorf("isAuthMessage: got %v, want %v", result, tt.expected)
+				t.Errorf("authAction: got %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -941,9 +949,6 @@ func TestLarkUnauthBeforeRoutingSignsOut(t *testing.T) {
 	}
 	if got[1]["ac"] != "2" || got[1]["au"] != "" {
 		t.Errorf("unauth should be answered as anonymous, got %v", got[1])
-	}
-	if client.authToken != "" {
-		t.Errorf("unauth should clear the pending token, got %q", client.authToken)
 	}
 	if client.authInfo != nil {
 		t.Errorf("unauth should clear the validated auth, or routing connects as %q", client.authInfo.UID)

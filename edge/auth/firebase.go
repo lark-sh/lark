@@ -3,16 +3,10 @@ package auth
 import (
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -25,9 +19,6 @@ const googleServiceAccountCertsBase = "https://www.googleapis.com/robot/v1/metad
 
 // Expected audience for Firebase Custom Tokens
 const firebaseCustomTokenAudience = "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit"
-
-// Cache refresh interval for Google's public keys
-const keyRefreshInterval = 1 * time.Hour
 
 // Firebase-specific errors
 var (
@@ -64,102 +55,6 @@ type FirebaseCustomTokenClaims struct {
 	Claims map[string]any `json:"claims,omitempty"` // Custom claims
 }
 
-// GoogleKeyCache caches Google's public keys for Firebase ID token verification.
-type GoogleKeyCache struct {
-	mu          sync.RWMutex
-	keys        map[string]*rsa.PublicKey // kid -> public key
-	lastRefresh time.Time
-	httpClient  *http.Client
-}
-
-// NewGoogleKeyCache creates a new cache for Google's public keys.
-func NewGoogleKeyCache() *GoogleKeyCache {
-	return &GoogleKeyCache{
-		keys: make(map[string]*rsa.PublicKey),
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-	}
-}
-
-// GetKey returns the public key for the given key ID.
-// Automatically refreshes the cache if needed.
-func (c *GoogleKeyCache) GetKey(kid string) (*rsa.PublicKey, error) {
-	c.mu.RLock()
-	key, ok := c.keys[kid]
-	needsRefresh := time.Since(c.lastRefresh) > keyRefreshInterval
-	c.mu.RUnlock()
-
-	if ok && !needsRefresh {
-		return key, nil
-	}
-
-	// Refresh keys
-	if err := c.refresh(); err != nil {
-		// If refresh fails but we have a cached key, use it
-		if ok {
-			return key, nil
-		}
-		return nil, fmt.Errorf("failed to fetch Google keys: %w", err)
-	}
-
-	c.mu.RLock()
-	key, ok = c.keys[kid]
-	c.mu.RUnlock()
-
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrKeyNotFound, kid)
-	}
-
-	return key, nil
-}
-
-// refresh fetches the latest public keys from Google.
-func (c *GoogleKeyCache) refresh() error {
-	resp, err := c.httpClient.Get(googleCertsURL)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-
-	// Parse the JSON response (map of kid -> PEM certificate)
-	var certs map[string]string
-	if err := json.Unmarshal(body, &certs); err != nil {
-		return fmt.Errorf("failed to parse certificates: %w", err)
-	}
-
-	// Parse certificates into public keys
-	newKeys := make(map[string]*rsa.PublicKey)
-	for kid, certPEM := range certs {
-		key, err := parsePublicKeyFromPEM(certPEM)
-		if err != nil {
-			// Log but don't fail - some keys might be in different formats
-			continue
-		}
-		newKeys[kid] = key
-	}
-
-	if len(newKeys) == 0 {
-		return errors.New("no valid keys found in response")
-	}
-
-	c.mu.Lock()
-	c.keys = newKeys
-	c.lastRefresh = time.Now()
-	c.mu.Unlock()
-
-	return nil
-}
-
 // parsePublicKeyFromPEM extracts an RSA public key from a PEM-encoded certificate.
 func parsePublicKeyFromPEM(pemStr string) (*rsa.PublicKey, error) {
 	block, _ := pem.Decode([]byte(pemStr))
@@ -178,120 +73,6 @@ func parsePublicKeyFromPEM(pemStr string) (*rsa.PublicKey, error) {
 	}
 
 	return rsaKey, nil
-}
-
-// serviceAccountKeyEntry holds cached keys for a service account.
-type serviceAccountKeyEntry struct {
-	keys        map[string]*rsa.PublicKey
-	lastRefresh time.Time
-}
-
-// ServiceAccountKeyCache caches public keys for Firebase service accounts.
-// Keys are fetched per-service-account from Google's metadata endpoint.
-type ServiceAccountKeyCache struct {
-	mu         sync.RWMutex
-	accounts   map[string]*serviceAccountKeyEntry // email -> keys
-	httpClient *http.Client
-}
-
-// NewServiceAccountKeyCache creates a new cache for service account public keys.
-func NewServiceAccountKeyCache() *ServiceAccountKeyCache {
-	return &ServiceAccountKeyCache{
-		accounts: make(map[string]*serviceAccountKeyEntry),
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-	}
-}
-
-// GetKey returns the public key for the given service account and key ID.
-// Automatically fetches and caches keys if needed.
-func (c *ServiceAccountKeyCache) GetKey(serviceAccountEmail, kid string) (*rsa.PublicKey, error) {
-	c.mu.RLock()
-	entry, hasEntry := c.accounts[serviceAccountEmail]
-	var key *rsa.PublicKey
-	var hasKey bool
-	var needsRefresh bool
-	if hasEntry {
-		key, hasKey = entry.keys[kid]
-		needsRefresh = time.Since(entry.lastRefresh) > keyRefreshInterval
-	}
-	c.mu.RUnlock()
-
-	if hasKey && !needsRefresh {
-		return key, nil
-	}
-
-	// Fetch keys for this service account
-	if err := c.refreshServiceAccount(serviceAccountEmail); err != nil {
-		// If refresh fails but we have a cached key, use it
-		if hasKey {
-			return key, nil
-		}
-		return nil, fmt.Errorf("failed to fetch service account keys: %w", err)
-	}
-
-	c.mu.RLock()
-	entry = c.accounts[serviceAccountEmail]
-	if entry != nil {
-		key, hasKey = entry.keys[kid]
-	}
-	c.mu.RUnlock()
-
-	if !hasKey {
-		return nil, fmt.Errorf("%w: %s", ErrKeyNotFound, kid)
-	}
-
-	return key, nil
-}
-
-// refreshServiceAccount fetches the latest public keys for a service account.
-func (c *ServiceAccountKeyCache) refreshServiceAccount(email string) error {
-	certsURL := googleServiceAccountCertsBase + url.PathEscape(email)
-	resp, err := c.httpClient.Get(certsURL)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-
-	// Parse the JSON response (map of kid -> PEM certificate)
-	var certs map[string]string
-	if err := json.Unmarshal(body, &certs); err != nil {
-		return fmt.Errorf("failed to parse certificates: %w", err)
-	}
-
-	// Parse certificates into public keys
-	newKeys := make(map[string]*rsa.PublicKey)
-	for kid, certPEM := range certs {
-		key, err := parsePublicKeyFromPEM(certPEM)
-		if err != nil {
-			// Log but don't fail - some keys might be in different formats
-			continue
-		}
-		newKeys[kid] = key
-	}
-
-	if len(newKeys) == 0 {
-		return errors.New("no valid keys found in response")
-	}
-
-	c.mu.Lock()
-	c.accounts[email] = &serviceAccountKeyEntry{
-		keys:        newKeys,
-		lastRefresh: time.Now(),
-	}
-	c.mu.Unlock()
-
-	return nil
 }
 
 // FirebaseValidator validates Firebase ID tokens and Firebase Custom tokens.

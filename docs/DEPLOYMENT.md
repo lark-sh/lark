@@ -477,6 +477,7 @@ Because the interval is in-memory buffering (not batching for throughput on a si
 | `BATCH_MAX_MESSAGES` | `100` | Messages buffered before a forced flush. |
 | `CLIENT_OUTBOX_MAX_BYTES` | `268435456` (256 MB) | Bytes the edge will queue for one client connection before dropping it. This is the buffer between the backend (which answers at memory speed) and a client draining at its own link speed, so it has to hold a full initial sync. A ceiling, not an allocation: memory is used only by what is actually queued. Kicks are logged at WARN with the reason `outbox full`. |
 | `CLIENT_OUTBOX_WARN_BYTES` | `67108864` (64 MB) | Queued bytes for one client at which a WARN (`Client outbox approaching limit`) is logged. If you see this in normal use, raise the cap before players hit it. |
+| `CLIENT_PREROUTING_MAX_BYTES` | `67108864` (64 MB) | Bytes the edge holds from one client until it knows which database the client is for. A client that sends more is dropped, with a WARN. |
 | `CLIENT_WRITE_DEADLINE` | `10s` | Base time one write to a client may take (Go duration). Fires only when the client has stopped taking bytes; a slow but draining client is never dropped by this. |
 | `CLIENT_WRITE_MIN_BYTES_PER_SEC` | `65536` | Added to the deadline per payload byte, so a large native-protocol frame gets proportionally longer (a 16 MB frame gets 10 s + 256 s at the default). Set to `0` to use the base deadline alone. |
 | `DEBUG` | `false` | Debug-level logging. |
