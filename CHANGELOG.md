@@ -6,7 +6,7 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
-## [0.6.1] — 2027-01-01
+## [0.7.0] — 2027-01-01
 
 ### Upgrading
 
