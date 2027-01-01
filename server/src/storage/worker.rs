@@ -337,8 +337,16 @@ impl StorageWorker {
             );
         }
 
-        // WAL files are NOT deleted here — they accumulate on disk and are
-        // cleaned up by an external process if desired (e.g. lark-compact)
+        // The sequence file is durable, and startup replays only WAL files after
+        // it, so the files this batch applied are never read again. Deleting them
+        // keeps disk use bounded by the data, not by everything ever written. The
+        // storage lock is held, so a backup that holds it sees none of them go.
+        if let Err(e) = reader.delete_before(new_sequence + 1).await {
+            warn!(
+                "[StorageWorker] {}: Failed to delete compacted WAL files up to {}: {}",
+                db_id, new_sequence, e
+            );
+        }
 
         let blob_size = state.session.io().size().await.unwrap_or(0);
         let elapsed = compact_start.elapsed();

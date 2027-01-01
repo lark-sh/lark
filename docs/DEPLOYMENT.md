@@ -449,7 +449,7 @@ Because the interval is in-memory buffering (not batching for throughput on a si
 
 #### WAL files and disk use
 
-`lark-server` doesn't delete WAL files. After a file is compacted into the blob, startup no longer reads it, but it stays in the database's `wal/` directory, and `lark-compact` doesn't remove it either. Disk use therefore grows with how much is written to a database, not just with how much data it holds. Allow for that when you size the disk, and alert on free space.
+`lark-server` deletes a WAL file once its storage worker has compacted it into the blob and recorded the new `sequence`, since startup never reads it again. A database's `wal/` directory holds only the files written since its last compaction, plus the active one. While a backup holds the storage lock (or a `.compacting` marker stops compaction), nothing is compacted or deleted, so the `wal/` directory grows until the backup finishes.
 
 Don't clear out `wal/` by hand. A database needs every WAL file since its last compaction, and deleting one of those loses writes or stops the database from loading.
 

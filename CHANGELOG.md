@@ -6,6 +6,10 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- `lark-server` deletes WAL files once they're compacted into the blob, so disk use no longer grows with everything ever written to a database. It used to leave them in `wal/` for good.
+
 ## [0.6.0] — 2026-12-31
 
 Many of these fixes came out of a security audit by @aharbick. Thank you!
