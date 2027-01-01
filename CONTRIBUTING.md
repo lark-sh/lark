@@ -128,7 +128,7 @@ Three layers, all per-database:
 
 **Lazy tree**: blob-backed databases start with a Sentinel root, so no data is in memory until first access. A read at a path triggers `promote_path`, which reads the subtree from the blob, replays any pending WAL entries on top, and inserts the result into the tree. Writes don't promote: `set_lazy` creates Sentinel intermediates that hold new leaves without touching surrounding data. Idle promoted paths get evicted back to Sentinels after ~30 s; re-promotion is deterministic so no data is ever lost.
 
-**Compaction**: a per-core `StorageWorker` (a Glommio task on the lower-priority queue) incrementally applies completed WAL files into the blob. The sidecar's free list lets dead bytes get reused for new writes so the blob stays roughly the size of its working set. Full re-compaction (rare) runs via the separate `lark-compact` CLI when `bytes_wasted ≥ 500 MB AND ≥ 20%` of blob size.
+**Compaction**: a per-core `StorageWorker` (a Glommio task on the lower-priority queue) incrementally applies completed WAL files into the blob, and deletes them once they are older than `LARK_WAL_RETENTION_DAYS`. The sidecar's free list lets dead bytes get reused for new writes so the blob stays roughly the size of its working set. Full re-compaction (rare) runs via the separate `lark-compact` CLI when `bytes_wasted ≥ 500 MB AND ≥ 20%` of blob size.
 
 See `blob/README.md` for the blob format internals and `docs/WRITE_LIFECYCLE.md` for what happens end-to-end when a write arrives.
 

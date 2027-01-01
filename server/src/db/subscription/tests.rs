@@ -333,7 +333,7 @@ fn test_query_identifier_order_by_child() {
         ..Default::default()
     };
     let id = params.identifier();
-    assert!(id.contains("\"i\":\".score\""));
+    assert!(id.contains("\"c\":\"score\""));
     assert!(id.contains("\"l\":5"));
 }
 

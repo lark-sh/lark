@@ -5,7 +5,7 @@
 //! 2. Storage worker picks up the completed WAL file
 //! 3. WAL entries are applied to the blob via BlobSession::apply_updates
 //! 4. Sequence file is updated
-//! 5. Processed WAL files are deleted
+//! 5. WAL files past the retention period are deleted
 //! 6. Data survives restart (reads from updated blob)
 
 mod common;
@@ -44,21 +44,22 @@ fn read_sequence(data_dir: &str, project: &str, db_name: &str) -> i64 {
     }
 }
 
-/// Count WAL files in the database's wal directory.
-fn count_wal_files(data_dir: &str, project: &str, db_name: &str) -> usize {
+/// Sequence numbers of the WAL files in the database's wal directory.
+fn wal_sequences(data_dir: &str, project: &str, db_name: &str) -> Vec<i64> {
     let wal_dir = format!("{}/{}/{}/wal", data_dir, project, db_name);
-    match std::fs::read_dir(&wal_dir) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .map(|ext| ext == "wal")
-                    .unwrap_or(false)
-            })
-            .count(),
-        Err(_) => 0,
-    }
+    let mut seqs: Vec<i64> = std::fs::read_dir(&wal_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    name.strip_suffix(".wal")?.parse().ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    seqs.sort();
+    seqs
 }
 
 /// Return the blob.lark path for a database directory, if it exists.
@@ -180,13 +181,13 @@ fn test_storage_worker_compacts_after_rotation() {
             seq
         );
 
-        // Verify: WAL files are NOT deleted by StorageWorker (that's lark-compact's job).
-        // After rotation we expect 2: the completed WAL + the active one.
-        let wal_count = count_wal_files(data_dir, "test-project", "compact-db");
+        // Verify: the compacted WAL file is new, so it's kept next to the active one.
+        let wal_seqs = wal_sequences(data_dir, "test-project", "compact-db");
         assert!(
-            wal_count >= 2,
-            "Expected at least 2 WAL files (completed + active), got {}",
-            wal_count
+            wal_seqs.contains(&seq) && wal_seqs.iter().any(|&s| s > seq),
+            "Expected the compacted file {} and the active one, got {:?}",
+            seq,
+            wal_seqs
         );
 
         // Verify: sidecar should exist and be non-empty (free list persisted)
@@ -217,7 +218,187 @@ fn test_storage_worker_compacts_after_rotation() {
         assert_eq!(client.once("/initial").await.unwrap(), json!("data"));
         assert_eq!(client.once("/bulk/item_0").await.unwrap(), json!(&chunk));
 
+        // Once that file is old, the next compaction deletes it.
+        let wal_dir = std::path::Path::new(data_dir).join("test-project/compact-db/wal");
+        let compacted = wal_dir.join(format!("{seq:06}.wal"));
+        make_old(&compacted);
+        trigger_rotation_and_wait(&client).await;
+        let next_seq = read_sequence(data_dir, "test-project", "compact-db");
+        assert!(next_seq > seq);
+        assert!(!compacted.exists());
+        assert!(wal_dir.join(format!("{next_seq:06}.wal")).exists());
+
         client.disconnect().await;
+    });
+}
+
+/// With every WAL file in the blob and deleted, new writes still get files that
+/// startup reads.
+#[test]
+fn test_writes_survive_a_restart_after_every_wal_file_is_deleted() {
+    run_test(|| async {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().to_str().unwrap();
+        write_test_blob(
+            data_dir,
+            "test-project",
+            "empty-wal-db",
+            &ArcValue::from_value(json!({"a": 1})),
+        );
+        let db_dir = temp_dir.path().join("test-project/empty-wal-db");
+        let compacted = db_dir.join("wal/000003.wal");
+        std::fs::create_dir_all(db_dir.join("wal")).unwrap();
+        std::fs::write(db_dir.join("sequence"), "3").unwrap();
+        std::fs::write(&compacted, "{\"o\":\"s\",\"p\":\"/a\",\"v\":1}\n").unwrap();
+        make_old(&compacted);
+
+        for (expected, write) in [
+            (json!({"a": 1}), "b"),
+            (json!({"a": 1, "b": true}), "c"),
+            (json!({"a": 1, "b": true, "c": true}), "d"),
+        ] {
+            let server = TestServer::with_persistence(data_dir);
+            server
+                .set_rules_with_ephemeral(
+                    "test-project",
+                    json!({"rules": {".read": true, ".write": true}}),
+                    false,
+                )
+                .unwrap();
+            let mut client = server.client();
+            client.connect("test-project/empty-wal-db").await;
+            assert_eq!(client.once("/").await.unwrap(), expected);
+            glommio::timer::sleep(Duration::from_millis(100)).await;
+            assert!(!compacted.exists());
+            client.set(&format!("/{write}"), json!(true)).await.unwrap();
+            glommio::timer::sleep(WAL_FLUSH_WAIT).await;
+            client.disconnect().await;
+            server.shutdown().await;
+            glommio::timer::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
+/// A backup from before a compaction, with the WAL files kept since, gives every
+/// write. This is what keeping them is for (docs/DEPLOYMENT.md).
+#[test]
+#[ignore] // Slow test — writes 5MB+ to trigger rotation
+fn test_an_old_backup_and_the_kept_wal_files_restore_everything() {
+    run_test(|| async {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().to_str().unwrap();
+        write_test_blob(
+            data_dir,
+            "test-project",
+            "backup-db",
+            &ArcValue::from_value(json!({"initial": "data"})),
+        );
+        let blob = temp_dir.path().join("test-project/backup-db/blob.lark");
+        let backup = std::fs::read(&blob).unwrap();
+        let open = || async {
+            let server = TestServer::with_persistence(data_dir);
+            server
+                .set_rules_with_ephemeral(
+                    "test-project",
+                    json!({"rules": {".read": true, ".write": true}}),
+                    false,
+                )
+                .unwrap();
+            let mut client = server.client();
+            client.connect("test-project/backup-db").await;
+            (server, client)
+        };
+
+        let (server, mut client) = open().await;
+        trigger_rotation_and_wait(&client).await;
+        client.set("/later", json!("not compacted")).await.unwrap();
+        let expected = client.once("/").await.unwrap();
+        assert!(read_sequence(data_dir, "test-project", "backup-db") > 0);
+        client.disconnect().await;
+        server.shutdown().await;
+        glommio::timer::sleep(Duration::from_millis(200)).await;
+
+        // Put back the backup, which has no sidecar or sequence file yet.
+        std::fs::write(&blob, backup).unwrap();
+        for name in ["sidecar.lark", "sequence"] {
+            std::fs::remove_file(blob.with_file_name(name)).unwrap();
+        }
+
+        let (_server, mut client) = open().await;
+        assert!(
+            client.once("/").await.unwrap() == expected,
+            "data is missing"
+        );
+        client.disconnect().await;
+    });
+}
+
+/// Set a WAL file's last write to longer ago than the default retention period.
+fn make_old(path: &std::path::Path) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let time = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    file.set_modified(time).unwrap();
+}
+
+/// Loading a database deletes old WAL files that are in the blob, and only those,
+/// but nothing while a backup holds the files still.
+#[test]
+fn test_loading_deletes_old_wal_files() {
+    run_test(|| async {
+        for held_by_backup in [false, true] {
+            let temp_dir = TempDir::new().unwrap();
+            let data_dir = temp_dir.path().to_str().unwrap();
+            write_test_blob(
+                data_dir,
+                "test-project",
+                "quiet-db",
+                &ArcValue::from_value(json!({"a": 1, "b": 2})),
+            );
+            let db_dir = temp_dir.path().join("test-project/quiet-db");
+            let wal_dir = db_dir.join("wal");
+            std::fs::create_dir_all(&wal_dir).unwrap();
+            std::fs::write(db_dir.join("sequence"), "2").unwrap();
+            for (seq, line) in [
+                (1, r#"{"o":"s","p":"/a","v":1}"#),
+                (2, r#"{"o":"s","p":"/b","v":2}"#),
+                (3, r#"{"o":"s","p":"/c","v":3}"#),
+            ] {
+                let path = wal_dir.join(format!("{seq:06}.wal"));
+                std::fs::write(&path, format!("{line}\n")).unwrap();
+                make_old(&path);
+            }
+            if held_by_backup {
+                std::fs::write(db_dir.join(".compacting"), "").unwrap();
+            }
+
+            // The second load reads what the first one left.
+            for _ in 0..2 {
+                let server = TestServer::with_persistence(data_dir);
+                server
+                    .set_rules_with_ephemeral(
+                        "test-project",
+                        json!({"rules": {".read": true, ".write": true}}),
+                        false,
+                    )
+                    .unwrap();
+                let mut client = server.client();
+                client.connect("test-project/quiet-db").await;
+                assert_eq!(
+                    client.once("/").await.unwrap(),
+                    json!({"a": 1, "b": 2, "c": 3})
+                );
+                glommio::timer::sleep(Duration::from_millis(100)).await;
+                client.disconnect().await;
+                server.shutdown().await;
+                glommio::timer::sleep(Duration::from_millis(100)).await;
+            }
+
+            for seq in 1..=2 {
+                let path = wal_dir.join(format!("{seq:06}.wal"));
+                assert_eq!(path.exists(), held_by_backup, "{path:?}");
+            }
+            assert!(wal_dir.join("000003.wal").exists(), "it isn't in the blob");
+        }
     });
 }
 
@@ -306,6 +487,12 @@ fn test_storage_worker_data_survives_restart() {
         let sidecar_before = sidecar_size(data_dir, "test-project", "restart-compact-db");
         assert!(sidecar_before > 0, "Sidecar should exist after compaction");
 
+        // Old enough for the restart to delete them.
+        let wal_dir = format!("{data_dir}/test-project/restart-compact-db/wal");
+        for seq in wal_sequences(data_dir, "test-project", "restart-compact-db") {
+            make_old(&std::path::Path::new(&wal_dir).join(format!("{seq:06}.wal")));
+        }
+
         // Shutdown
         client.disconnect().await;
         server.shutdown().await;
@@ -349,8 +536,41 @@ fn test_storage_worker_data_survives_restart() {
             "Bulk compacted data should survive restart"
         );
 
+        let wal_seqs = wal_sequences(data_dir, "test-project", "restart-compact-db");
+        assert!(
+            wal_seqs.iter().all(|&s| s > seq),
+            "Only WAL files after sequence {} should remain, got {:?}",
+            seq,
+            wal_seqs
+        );
+
+        // A write after the restart lands in a WAL file that continues from the
+        // sequence, and survives a second restart.
+        client2.set("/after", json!("restart")).await.unwrap();
+        glommio::timer::sleep(WAL_FLUSH_WAIT).await;
         client2.disconnect().await;
         server2.shutdown().await;
+        glommio::timer::sleep(Duration::from_millis(100)).await;
+
+        let server3 = TestServer::restart_with_persistence(data_dir);
+        server3
+            .set_rules_with_ephemeral(
+                "test-project",
+                json!({"rules": {".read": true, ".write": true}}),
+                false,
+            )
+            .unwrap();
+        let mut client3 = server3.client();
+        client3.connect("test-project/restart-compact-db").await;
+        glommio::timer::sleep(Duration::from_millis(500)).await;
+        assert_eq!(client3.once("/after").await.unwrap(), json!("restart"));
+        assert_eq!(
+            client3.once("/marker").await.unwrap(),
+            json!("compacted_value")
+        );
+
+        client3.disconnect().await;
+        server3.shutdown().await;
     });
 }
 

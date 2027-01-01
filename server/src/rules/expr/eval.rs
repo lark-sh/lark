@@ -224,6 +224,14 @@ fn eval_call(callee: &Expr, args: &[Expr], ctx: &EvalContext) -> Result<Value, E
     Ok(Value::Null)
 }
 
+/// Whether `expr`, which evaluated to `value`, is a `query.` property that the
+/// query leaves out.
+fn is_missing_query_bound(expr: &Expr, value: &Value) -> bool {
+    matches!(value, Value::Null)
+        && matches!(expr, Expr::Member { object, .. }
+            if matches!(&**object, Expr::Ident(name) if name == "query"))
+}
+
 fn eval_binary(
     op: BinaryOp,
     left: &Expr,
@@ -252,6 +260,16 @@ fn eval_binary(
     // Evaluate both sides for other operators
     let left_val = eval(left, ctx)?;
     let right_val = eval(right, ctx)?;
+
+    // A bound the query doesn't have is null, which compares as 0. Without this,
+    // `query.limitToFirst <= 100` would allow a query with no limit at all.
+    if matches!(
+        op,
+        BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte
+    ) && (is_missing_query_bound(left, &left_val) || is_missing_query_bound(right, &right_val))
+    {
+        return Ok(Value::Bool(false));
+    }
 
     let result = match op {
         BinaryOp::StrictEq => Value::Bool(strict_equals(&left_val, &right_val)),

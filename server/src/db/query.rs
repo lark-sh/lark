@@ -116,6 +116,11 @@ pub struct Query {
     pub tag: Option<i32>,
 }
 
+/// `text` as a JSON string, so that no character in it can end it early.
+fn json_string(text: &str) -> String {
+    Value::from(text).to_string()
+}
+
 impl Query {
     /// Check if this query has any constraints.
     /// Priority is the true default ordering - Key/Value/Child are explicit constraints.
@@ -146,7 +151,8 @@ impl Query {
         match &self.order_by {
             OrderBy::Key => parts.push("\"i\":\".key\"".to_string()),
             OrderBy::Value => parts.push("\"i\":\".value\"".to_string()),
-            OrderBy::Child(path) => parts.push(format!("\"i\":\".{}\"", path)),
+            // Named apart from the two above: a child can be called `key`.
+            OrderBy::Child(path) => parts.push(format!("\"c\":{}", json_string(path))),
             OrderBy::Priority => {} // Don't add anything for priority (default)
         }
 
@@ -158,7 +164,7 @@ impl Query {
                 serde_json::to_string(&bound.value).unwrap_or_default()
             ));
             if let Some(ref key) = bound.key {
-                parts.push(format!("\"sn\":\"{}\"", key));
+                parts.push(format!("\"sn\":{}", json_string(key)));
             }
         }
 
@@ -170,7 +176,7 @@ impl Query {
                 serde_json::to_string(&bound.value).unwrap_or_default()
             ));
             if let Some(ref key) = bound.key {
-                parts.push(format!("\"en\":\"{}\"", key));
+                parts.push(format!("\"en\":{}", json_string(key)));
             }
         }
 
@@ -182,8 +188,8 @@ impl Query {
             parts.push("\"sin\":true".to_string());
             parts.push(format!("\"sp\":{}", val));
             if let Some(ref key) = bound.key {
-                parts.push(format!("\"en\":\"{}\"", key));
-                parts.push(format!("\"sn\":\"{}\"", key));
+                parts.push(format!("\"en\":{}", json_string(key)));
+                parts.push(format!("\"sn\":{}", json_string(key)));
             }
         }
 
@@ -474,19 +480,24 @@ impl QueryParams {
             map.insert("limitToLast".to_string(), Value::Number(n.into()));
         }
 
-        // Range bounds — use the value directly
-        if let Some(ref v) = self.start_at {
-            map.insert("startAt".to_string(), v.clone());
-        } else if let Some(ref v) = self.start_after {
-            map.insert("startAt".to_string(), v.clone());
-        }
-        if let Some(ref v) = self.end_at {
-            map.insert("endAt".to_string(), v.clone());
-        } else if let Some(ref v) = self.end_before {
-            map.insert("endAt".to_string(), v.clone());
-        }
-        if let Some(ref v) = self.equal_to {
-            map.insert("equalTo".to_string(), v.clone());
+        // Range bounds — use the value directly. An equalTo and a startAt and endAt
+        // with the same value are the same query, and Firebase SDKs send the
+        // second, so the rules see all three for either.
+        let equal_to = self.equal_to.as_ref().or_else(|| {
+            self.start_at
+                .as_ref()
+                .filter(|start| self.end_at.as_ref() == Some(start))
+        });
+        let start = equal_to
+            .or(self.start_at.as_ref())
+            .or(self.start_after.as_ref());
+        let end = equal_to
+            .or(self.end_at.as_ref())
+            .or(self.end_before.as_ref());
+        for (name, bound) in [("equalTo", equal_to), ("startAt", start), ("endAt", end)] {
+            if let Some(value) = bound {
+                map.insert(name.to_string(), value.clone());
+            }
         }
 
         Arc::new(map)
@@ -796,7 +807,7 @@ mod tests {
             order_by: OrderBy::Child("score".to_string()),
             ..Default::default()
         };
-        assert!(query.identifier().contains("\"i\":\".score\""));
+        assert!(query.identifier().contains("\"c\":\"score\""));
     }
 
     #[test]

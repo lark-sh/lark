@@ -8,6 +8,7 @@
 //! 2. Lists WAL files and finds completed ones (not the active one)
 //! 3. Syncs those WAL files, then applies their entries to the blob
 //! 4. Writes the new sequence file
+//! 5. Deletes WAL files the blob has had for longer than the retention period
 //!
 //! The worker maintains persistent per-database state (BlobSession + IO handle)
 //! across compaction requests, lazily initialized on first request for each database.
@@ -15,7 +16,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use glommio::channels::local_channel::{LocalReceiver, LocalSender};
 use lark_blob::wal::coalesce_wal_entries;
@@ -32,11 +34,65 @@ use crate::storage::wal::WalReader;
 /// nothing clears it, and compaction stays stopped until something does.
 const STALE_MARKER_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// How long a WAL file is kept once its entries are in the blob, counted from its
+/// last write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalRetention {
+    Days(u64),
+    /// Never delete WAL files.
+    Forever,
+}
+
+impl WalRetention {
+    pub const DEFAULT: Self = Self::Days(7);
+}
+
+impl std::str::FromStr for WalRetention {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s == "off" {
+            return Ok(Self::Forever);
+        }
+        s.parse()
+            .map(Self::Days)
+            .map_err(|_| "expected a number of days, or `off` to keep every WAL file".to_string())
+    }
+}
+
+/// The retention in days, or `u64::MAX` to keep every file.
+static WAL_RETENTION_DAYS: AtomicU64 = AtomicU64::new(match WalRetention::DEFAULT {
+    WalRetention::Days(days) => days,
+    WalRetention::Forever => u64::MAX,
+});
+
+/// Set how long compacted WAL files are kept (`LARK_WAL_RETENTION_DAYS`).
+pub fn set_wal_retention(retention: WalRetention) {
+    let days = match retention {
+        WalRetention::Days(days) => days,
+        WalRetention::Forever => u64::MAX,
+    };
+    WAL_RETENTION_DAYS.store(days, Ordering::SeqCst);
+}
+
+/// Compacted WAL files last written at or before this time can go. None if they
+/// are all kept.
+fn wal_cutoff() -> Option<SystemTime> {
+    let days = WAL_RETENTION_DAYS.load(Ordering::Relaxed);
+    SystemTime::now().checked_sub(Duration::from_secs(days.checked_mul(24 * 60 * 60)?))
+}
+
 /// Messages sent from Database to StorageWorker.
 #[allow(clippy::large_enum_variant)] // Compact dominates; boxing would churn all call sites
 pub enum StorageWorkerMessage {
     /// Compact WAL files into the blob.
     Compact(CompactionRequest),
+    /// Delete WAL files past the retention period. Compaction does this too, but
+    /// a database with few writes rarely compacts, so loading one asks for it.
+    CleanUpWal {
+        data_dir: PathBuf,
+        database_id: String,
+    },
     /// Database is shutting down — clean up cached state.
     Shutdown { database_id: String },
 }
@@ -105,6 +161,14 @@ impl StorageWorker {
                         );
                     }
                 }
+                StorageWorkerMessage::CleanUpWal {
+                    data_dir,
+                    database_id,
+                } => match lock_for_changes(&data_dir, &database_id) {
+                    Ok(Some(_storage_lock)) => delete_old_wal(&data_dir, &database_id).await,
+                    Ok(None) => {}
+                    Err(e) => warn!("[StorageWorker] {}: {}", database_id, e),
+                },
                 StorageWorkerMessage::Compact(request) => {
                     let db_id = request.database_id.clone();
                     match self.process_compaction(request).await {
@@ -120,7 +184,7 @@ impl StorageWorker {
     }
 
     /// Get or lazily initialize the persistent state for a database.
-    /// `blob_gen` and `blob_path` come from the caller's `scan_db_dir` result.
+    /// `blob_gen` and `blob_path` come from the caller's `find_blob` result.
     /// `cached_io` is the shared CachedIO from the Database's BlobSession (via clone_for_reading).
     async fn get_or_init_state(
         &mut self,
@@ -165,33 +229,27 @@ impl StorageWorker {
 
     /// Process a single compaction request.
     async fn process_compaction(&mut self, request: CompactionRequest) -> Result<(), String> {
+        let data_dir = request.data_dir.clone();
+        let db_id = request.database_id.clone();
+
+        // The WAL keeps a skipped batch for next time.
+        let Some(_storage_lock) = lock_for_changes(&data_dir, &db_id)? else {
+            return Ok(());
+        };
+        self.compact_wal(request).await?;
+        delete_old_wal(&data_dir, &db_id).await;
+        Ok(())
+    }
+
+    /// Apply completed WAL files to the blob. The caller holds the storage lock.
+    async fn compact_wal(&mut self, request: CompactionRequest) -> Result<(), String> {
         let data_dir = request.data_dir;
         let db_id = request.database_id;
         let inbox_sender = request.inbox_sender;
 
-        // Held until this batch has written the sequence file, so lark-compact can't
-        // copy the blob while it changes. The WAL keeps a skipped batch for next time.
-        let Some(_storage_lock) =
-            try_lock_storage(&data_dir).map_err(|e| format!("locking {:?}: {}", data_dir, e))?
-        else {
-            debug!("[StorageWorker] {}: storage lock held, skipping", db_id);
-            return Ok(());
-        };
-
-        // 1. Single directory scan: check for .compacting marker and find highest blob.
-        let (is_compacting, highest_blob) = scan_db_dir(&data_dir);
-
-        if is_compacting {
-            debug!(
-                "[StorageWorker] {}: .compacting marker present, skipping",
-                db_id
-            );
-            warn_if_marker_is_stale(&data_dir, &db_id);
-            return Ok(());
-        }
-
+        // 1. Find the blob.
         let (blob_gen, blob_path) =
-            highest_blob.ok_or_else(|| format!("no blob file found in {:?}", data_dir))?;
+            find_blob(&data_dir).ok_or_else(|| format!("no blob file found in {:?}", data_dir))?;
 
         // 2. If blob generation changed (lark-compact replaced blob.lark and bumped blob.generation),
         //    drop cached state so get_or_init_state re-opens on the new blob. The Database
@@ -337,9 +395,6 @@ impl StorageWorker {
             );
         }
 
-        // WAL files are NOT deleted here — they accumulate on disk and are
-        // cleaned up by an external process if desired (e.g. lark-compact)
-
         let blob_size = state.session.io().size().await.unwrap_or(0);
         let elapsed = compact_start.elapsed();
 
@@ -355,6 +410,51 @@ impl StorageWorker {
         );
 
         Ok(())
+    }
+}
+
+/// Take the storage lock to change a database's files. None if they have to hold
+/// still: something else has the lock, or a backup or lark-compact left a
+/// `.compacting` marker. The lock is held until the change is complete, so they
+/// can't copy the files while it is being made.
+fn lock_for_changes(data_dir: &Path, db_id: &str) -> Result<Option<std::fs::File>, String> {
+    let Some(lock) =
+        try_lock_storage(data_dir).map_err(|e| format!("locking {:?}: {}", data_dir, e))?
+    else {
+        debug!("[StorageWorker] {}: storage lock held, skipping", db_id);
+        return Ok(None);
+    };
+    if data_dir.join(".compacting").exists() {
+        debug!(
+            "[StorageWorker] {}: .compacting marker present, skipping",
+            db_id
+        );
+        warn_if_marker_is_stale(data_dir, db_id);
+        return Ok(None);
+    }
+    Ok(Some(lock))
+}
+
+/// Delete WAL files that are in the blob and past the retention period. The
+/// caller holds the storage lock. A failure costs disk space, not data, so it is
+/// only logged.
+async fn delete_old_wal(data_dir: &Path, db_id: &str) {
+    let Some(cutoff) = wal_cutoff() else {
+        return;
+    };
+    // 0 if there is no readable sequence file, and no WAL file is that low.
+    let blob_sequence = read_sequence_file(&data_dir.join("sequence")).await;
+    let reader = WalReader::new(&data_dir.join("wal"));
+    match reader.delete_through(blob_sequence, cutoff).await {
+        Ok(0) => {}
+        Ok(count) => info!(
+            "[StorageWorker] {}: Deleted {} old WAL file(s) that are in the blob",
+            db_id, count
+        ),
+        Err(e) => warn!(
+            "[StorageWorker] {}: Failed to delete old WAL files: {}",
+            db_id, e
+        ),
     }
 }
 
@@ -374,16 +474,11 @@ fn warn_if_marker_is_stale(data_dir: &Path, db_id: &str) {
     }
 }
 
-/// Check for `.compacting` marker and `blob.lark` existence, read `blob.generation`.
-fn scan_db_dir(data_dir: &std::path::Path) -> (bool, Option<(u64, PathBuf)>) {
-    let is_compacting = data_dir.join(".compacting").exists();
-    let bp = blob_path(data_dir);
-    if bp.exists() {
-        let generation = read_blob_generation(data_dir);
-        (is_compacting, Some((generation, bp)))
-    } else {
-        (is_compacting, None)
-    }
+/// The blob's generation and path, if there is a blob.
+fn find_blob(data_dir: &Path) -> Option<(u64, PathBuf)> {
+    let path = blob_path(data_dir);
+    path.exists()
+        .then(|| (read_blob_generation(data_dir), path))
 }
 
 /// Read the sequence file. Returns 0 if the file doesn't exist or can't be parsed.
@@ -394,5 +489,25 @@ async fn read_sequence_file(path: &Path) -> i64 {
             s.trim().parse::<i64>().unwrap_or(0)
         }
         Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_retention_is_a_number_of_days_or_off() {
+        for (text, expected) in [
+            ("7", Some(WalRetention::Days(7))),
+            ("0", Some(WalRetention::Days(0))),
+            ("off", Some(WalRetention::Forever)),
+            ("", None),
+            ("-1", None),
+            ("7d", None),
+            ("1.5", None),
+        ] {
+            assert_eq!(text.parse().ok(), expected, "{text:?}");
+        }
     }
 }

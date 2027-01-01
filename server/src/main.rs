@@ -8,7 +8,7 @@ use glommio::channels::local_channel;
 use glommio::{Latency, Shares, executor};
 use lark_server::executor::{ExecutorPool, ExecutorPoolConfig};
 use lark_server::server::{CoreHandler, CoreHandlerConfig};
-use lark_server::storage::StorageWorker;
+use lark_server::storage::{StorageWorker, WalRetention, set_wal_retention};
 use lark_server::transport::proxy::ProxyListener;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -125,6 +125,12 @@ pub struct Args {
         env = "LARK_FSYNC_ON_WAL_FLUSH"
     )]
     pub fsync_on_wal_flush: bool,
+
+    /// Days a WAL file is kept after its last write, once its entries are in the
+    /// blob. Files that aren't in the blob yet are always kept. `off` never
+    /// deletes any.
+    #[arg(long, default_value = "7", env = "LARK_WAL_RETENTION_DAYS")]
+    pub wal_retention_days: WalRetention,
 
     /// Maximum distinct subscriptions (listeners/views) one client connection may
     /// hold on a database. Exceeding it NACKs the SUBSCRIBE with
@@ -308,6 +314,7 @@ fn main() {
     lark_server::db::set_eviction_idle_secs(args.eviction_idle_secs);
     lark_server::db::set_wal_sync_interval_ms(args.wal_sync_interval_ms);
     lark_server::db::set_fsync_on_wal_flush(args.fsync_on_wal_flush);
+    set_wal_retention(args.wal_retention_days);
     lark_server::db::set_max_subscriptions_per_client(args.max_subscriptions_per_client);
     lark_server::db::set_max_transaction_ops(args.max_transaction_ops);
     lark_server::db::set_max_rules_loads(args.max_rules_loads);

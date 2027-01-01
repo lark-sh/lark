@@ -7,6 +7,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tracing::debug;
 
 use super::fsync::AppendFile;
@@ -499,20 +500,23 @@ impl WalReader {
         Ok(())
     }
 
-    /// Delete all WAL files with sequence < max_sequence.
-    pub async fn delete_before(&self, max_sequence: i64) -> io::Result<()> {
-        let files = self.list_files().await?;
-
-        for filename in files {
-            if let Some(seq) = parse_wal_sequence(&filename)
-                && seq < max_sequence
-            {
-                let path = self.dir.join(&filename);
-                super::fsync::remove_file_async(&path).await?;
+    /// Delete WAL files up to `sequence` that were last written at or before
+    /// `cutoff`, and return how many. Goes from the oldest and stops at the first
+    /// one to keep, so the files that stay have no gaps: replaying them on top of
+    /// an older backup gives every write since.
+    pub async fn delete_through(&self, sequence: i64, cutoff: SystemTime) -> io::Result<usize> {
+        let mut deleted = 0;
+        for filename in self.list_files().await? {
+            let path = self.dir.join(&filename);
+            let is_old = parse_wal_sequence(&filename).is_some_and(|seq| seq <= sequence)
+                && std::fs::metadata(&path)?.modified()? <= cutoff;
+            if !is_old {
+                break;
             }
+            super::fsync::remove_file_async(&path).await?;
+            deleted += 1;
         }
-
-        Ok(())
+        Ok(deleted)
     }
 }
 
@@ -607,31 +611,39 @@ mod tests {
     }
 
     #[test]
-    fn test_wal_delete_before() {
+    fn test_wal_delete_through() {
         block_on(async {
-            let temp_dir = TempDir::new().unwrap();
-            let wal_dir = temp_dir.path().join("wal");
-
-            // Write entries across multiple files
-            {
-                let mut writer = WalWriter::new(&wal_dir).await.unwrap();
-                writer.append_one(&WalEntry::set("/a", json!(1))).unwrap();
-                writer.sync(false).await.unwrap();
+            let day = std::time::Duration::from_secs(24 * 60 * 60);
+            let now = SystemTime::now();
+            // Files 1 to 5 were last written this many days ago.
+            for (ages, sequence, kept) in [
+                ([9, 8, 7, 6, 5], 5, vec![4, 5]),
+                // Old, but not in the blob yet.
+                ([9, 8, 7, 6, 5], 2, vec![3, 4, 5]),
+                ([9, 8, 7, 6, 5], 0, vec![1, 2, 3, 4, 5]),
+                // File 2 is kept, so what follows it is too.
+                ([9, 1, 9, 9, 9], 5, vec![2, 3, 4, 5]),
+                ([1, 1, 1, 1, 1], 5, vec![1, 2, 3, 4, 5]),
+                ([9, 9, 9, 9, 9], 5, vec![]),
+            ] {
+                let temp_dir = TempDir::new().unwrap();
+                for (i, age) in ages.iter().enumerate() {
+                    let path = temp_dir.path().join(format!("{:06}.wal", i + 1));
+                    let file = std::fs::File::create(path).unwrap();
+                    file.set_modified(now - day * *age).unwrap();
+                }
+                let reader = WalReader::new(temp_dir.path());
+                let deleted = reader.delete_through(sequence, now - day * 7).await;
+                let left: Vec<i64> = reader
+                    .list_files()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter_map(|name| parse_wal_sequence(name))
+                    .collect();
+                assert_eq!(left, kept, "{ages:?} through {sequence}");
+                assert_eq!(deleted.unwrap(), 5 - kept.len());
             }
-            {
-                let mut writer = WalWriter::new(&wal_dir).await.unwrap();
-                writer.append_one(&WalEntry::set("/b", json!(2))).unwrap();
-                writer.sync(false).await.unwrap();
-            }
-
-            // Delete files before sequence 2
-            let reader = WalReader::new(&wal_dir);
-            reader.delete_before(2).await.unwrap();
-
-            // Only sequence 2 should remain
-            let entries = reader.read_all().await.unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].path, "/b");
         })
     }
 
