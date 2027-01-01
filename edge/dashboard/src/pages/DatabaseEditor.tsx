@@ -313,6 +313,7 @@ export function DatabaseEditor() {
         await db.ref(fullPath).set(newValue);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to update data');
+        return false; // the editor goes back to the stored value
       }
     },
     [db, currentRefPath],
