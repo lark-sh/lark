@@ -6,6 +6,14 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- The dashboard and the sticky-notes example use `@lark-sh/client` 0.3.
+
+### Fixed
+
+- The dashboard's data editor goes back to the stored value when a write fails. It used to keep showing the value that wasn't saved.
+
 ## [0.7.0] — 2027-01-01
 
 ### Upgrading

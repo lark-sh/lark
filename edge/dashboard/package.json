@@ -10,7 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@lark-sh/client": "^0.1.27",
+    "@lark-sh/client": "^0.3.0",
     "@types/prismjs": "^1.26.5",
     "chart.js": "^4.5.1",
     "json-edit-react": "^1.29.0",
