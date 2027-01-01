@@ -21,7 +21,7 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 ### Added
 
-- `LARK_WAL_RETENTION_DAYS` (default 7): how long to keep a WAL file after its last write, once it has been compacted into the blob. `off` keeps every file. WAL files used to stay on disk for good.
+- `LARK_WAL_RETENTION_DAYS` (default 7): how long to keep a WAL file after its last write, once it has been compacted into the blob. `off` keeps every file. WAL files used to stay on disk for good, so disk use grew with everything ever written to a database. Thank you to @aharbick, who contributed to this in #161.
 
 ### Fixed
 

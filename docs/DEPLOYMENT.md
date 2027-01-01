@@ -456,6 +456,8 @@ The files kept are a safety net for a damaged blob: you can restore a backup and
 
 When you size the disk, allow for a retention period's worth of writes on top of the data itself, and alert on free space.
 
+While a backup holds the storage lock, or a `.compacting` marker stops compaction, nothing is compacted or deleted, so `wal/` grows until the backup finishes.
+
 Don't clear out `wal/` by hand. A database needs every WAL file since its last compaction, and deleting one of those loses writes or stops the database from loading.
 
 ### `lark-edge` (the gateway / coordinator)

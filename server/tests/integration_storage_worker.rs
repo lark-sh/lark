@@ -44,21 +44,22 @@ fn read_sequence(data_dir: &str, project: &str, db_name: &str) -> i64 {
     }
 }
 
-/// Count WAL files in the database's wal directory.
-fn count_wal_files(data_dir: &str, project: &str, db_name: &str) -> usize {
+/// Sequence numbers of the WAL files in the database's wal directory.
+fn wal_sequences(data_dir: &str, project: &str, db_name: &str) -> Vec<i64> {
     let wal_dir = format!("{}/{}/{}/wal", data_dir, project, db_name);
-    match std::fs::read_dir(&wal_dir) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .map(|ext| ext == "wal")
-                    .unwrap_or(false)
-            })
-            .count(),
-        Err(_) => 0,
-    }
+    let mut seqs: Vec<i64> = std::fs::read_dir(&wal_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    name.strip_suffix(".wal")?.parse().ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    seqs.sort();
+    seqs
 }
 
 /// Return the blob.lark path for a database directory, if it exists.
@@ -181,11 +182,12 @@ fn test_storage_worker_compacts_after_rotation() {
         );
 
         // Verify: the compacted WAL file is new, so it's kept next to the active one.
-        let wal_count = count_wal_files(data_dir, "test-project", "compact-db");
+        let wal_seqs = wal_sequences(data_dir, "test-project", "compact-db");
         assert!(
-            wal_count >= 2,
-            "Expected at least 2 WAL files (completed + active), got {}",
-            wal_count
+            wal_seqs.contains(&seq) && wal_seqs.iter().any(|&s| s > seq),
+            "Expected the compacted file {} and the active one, got {:?}",
+            seq,
+            wal_seqs
         );
 
         // Verify: sidecar should exist and be non-empty (free list persisted)
@@ -485,6 +487,12 @@ fn test_storage_worker_data_survives_restart() {
         let sidecar_before = sidecar_size(data_dir, "test-project", "restart-compact-db");
         assert!(sidecar_before > 0, "Sidecar should exist after compaction");
 
+        // Old enough for the restart to delete them.
+        let wal_dir = format!("{data_dir}/test-project/restart-compact-db/wal");
+        for seq in wal_sequences(data_dir, "test-project", "restart-compact-db") {
+            make_old(&std::path::Path::new(&wal_dir).join(format!("{seq:06}.wal")));
+        }
+
         // Shutdown
         client.disconnect().await;
         server.shutdown().await;
@@ -528,8 +536,41 @@ fn test_storage_worker_data_survives_restart() {
             "Bulk compacted data should survive restart"
         );
 
+        let wal_seqs = wal_sequences(data_dir, "test-project", "restart-compact-db");
+        assert!(
+            wal_seqs.iter().all(|&s| s > seq),
+            "Only WAL files after sequence {} should remain, got {:?}",
+            seq,
+            wal_seqs
+        );
+
+        // A write after the restart lands in a WAL file that continues from the
+        // sequence, and survives a second restart.
+        client2.set("/after", json!("restart")).await.unwrap();
+        glommio::timer::sleep(WAL_FLUSH_WAIT).await;
         client2.disconnect().await;
         server2.shutdown().await;
+        glommio::timer::sleep(Duration::from_millis(100)).await;
+
+        let server3 = TestServer::restart_with_persistence(data_dir);
+        server3
+            .set_rules_with_ephemeral(
+                "test-project",
+                json!({"rules": {".read": true, ".write": true}}),
+                false,
+            )
+            .unwrap();
+        let mut client3 = server3.client();
+        client3.connect("test-project/restart-compact-db").await;
+        glommio::timer::sleep(Duration::from_millis(500)).await;
+        assert_eq!(client3.once("/after").await.unwrap(), json!("restart"));
+        assert_eq!(
+            client3.once("/marker").await.unwrap(),
+            json!("compacted_value")
+        );
+
+        client3.disconnect().await;
+        server3.shutdown().await;
     });
 }
 
