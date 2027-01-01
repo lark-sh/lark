@@ -4,7 +4,7 @@ Notable changes to Lark are documented here. The format is based on [Keep a Chan
 
 > **Pre-1.0:** Lark is versioned `0.x`. Breaking changes in `0.x` releases are rare and always called out here; if a release changes the on-disk format, it ships with a migration path. Even so, **back up before upgrading** (see [BACKUP.md](docs/BACKUP.md)) — downgrades aren't supported, so the way back from a bad upgrade is a restore. For how we think about `1.0.0`, see [Project status](README.md#project-status) in the README.
 
-## [Unreleased]
+## [0.7.1] — 2027-01-01
 
 ### Changed
 
