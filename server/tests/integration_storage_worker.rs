@@ -230,6 +230,53 @@ fn test_storage_worker_compacts_after_rotation() {
     });
 }
 
+/// With every WAL file in the blob and deleted, new writes still get files that
+/// startup reads.
+#[test]
+fn test_writes_survive_a_restart_after_every_wal_file_is_deleted() {
+    run_test(|| async {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().to_str().unwrap();
+        write_test_blob(
+            data_dir,
+            "test-project",
+            "empty-wal-db",
+            &ArcValue::from_value(json!({"a": 1})),
+        );
+        let db_dir = temp_dir.path().join("test-project/empty-wal-db");
+        let compacted = db_dir.join("wal/000003.wal");
+        std::fs::create_dir_all(db_dir.join("wal")).unwrap();
+        std::fs::write(db_dir.join("sequence"), "3").unwrap();
+        std::fs::write(&compacted, "{\"o\":\"s\",\"p\":\"/a\",\"v\":1}\n").unwrap();
+        make_old(&compacted);
+
+        for (expected, write) in [
+            (json!({"a": 1}), "b"),
+            (json!({"a": 1, "b": true}), "c"),
+            (json!({"a": 1, "b": true, "c": true}), "d"),
+        ] {
+            let server = TestServer::with_persistence(data_dir);
+            server
+                .set_rules_with_ephemeral(
+                    "test-project",
+                    json!({"rules": {".read": true, ".write": true}}),
+                    false,
+                )
+                .unwrap();
+            let mut client = server.client();
+            client.connect("test-project/empty-wal-db").await;
+            assert_eq!(client.once("/").await.unwrap(), expected);
+            glommio::timer::sleep(Duration::from_millis(100)).await;
+            assert!(!compacted.exists());
+            client.set(&format!("/{write}"), json!(true)).await.unwrap();
+            glommio::timer::sleep(WAL_FLUSH_WAIT).await;
+            client.disconnect().await;
+            server.shutdown().await;
+            glommio::timer::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
 /// A backup from before a compaction, with the WAL files kept since, gives every
 /// write. This is what keeping them is for (docs/DEPLOYMENT.md).
 #[test]
